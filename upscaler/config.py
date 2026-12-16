@@ -1,17 +1,23 @@
 import os
+from pathlib import Path
 
 import torch
 
 
+_DATA_DIR = Path.cwd() / "data"
+_ROOT_CSV = Path.cwd() / "pdb_df.csv"
 
 CSV_FILE = os.environ.get(
     "UPSCALER_CSV",
-    os.path.join(os.getcwd(), "pdb_df.csv"),
+    str(_ROOT_CSV if _ROOT_CSV.is_file() else _DATA_DIR / "pdb_df.csv"),
 )
-DATA_FOLDER = os.environ.get(
-    "UPSCALER_DATA_DIR",
-    os.path.join(os.getcwd(), "data"),
-)
+DATA_FOLDER = os.environ.get("UPSCALER_DATA_DIR")
+if DATA_FOLDER is None:
+    archive = Path.cwd() / "old" / "mini_data"
+    has_structures = _DATA_DIR.is_dir() and any(
+        p.suffix in (".pdb", ".cif") and p.is_file() for p in _DATA_DIR.iterdir()
+    )
+    DATA_FOLDER = str(archive if archive.is_dir() and not has_structures else _DATA_DIR)
 
 RESOLUTION_GOOD = float(os.environ.get("UPSCALER_RES_GOOD", 2.0))
 RESOLUTION_BAD = float(os.environ.get("UPSCALER_RES_BAD", 3.5))

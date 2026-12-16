@@ -1,7 +1,10 @@
 from __future__ import annotations
 import os
+import hashlib
+import json
 import logging
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import math
 import random
@@ -14,6 +17,7 @@ from torch.utils.data import Dataset, Sampler
 from tqdm import tqdm
 
 from upscaler.data.align import (
+    BACKBONE_ATOMS,
     align_structures,
     align_structures_stats,
     kabsch_superimpose,
@@ -64,7 +68,7 @@ def _get_residue_data(coords, atom_names, res_names, res_seqs,
     new_res_idx = 0
     for res_id in sorted(residues.keys()):
         res = residues[res_id]
-        if 'N' in res['atoms'] and 'CA' in res['atoms'] and 'C' in res['atoms']:
+        if BACKBONE_ATOMS <= res['atoms'].keys():
             n_coord = res['atoms']['N']
             ca_coord = res['atoms']['CA']
             c_coord = res['atoms']['C']
@@ -185,8 +189,8 @@ class ProteinUpscalingDataset(Dataset):
     def _pair_stats(self, idx: int) -> tuple[bool, int, float, float]:
         """Считает статистику пары: (parsed_ok, n_atoms, rmsd, coverage).
 
-        ``parsed_ok`` — удалось ли распарсить и сопоставить хоть какие-то
-        атомы (n_atoms > 0). Пороги фильтрации тут НЕ применяются — это делает
+        ``parsed_ok`` — удалось ли сопоставить атомы остатков с полным каркасом.
+        Пороги фильтрации применяет
         :meth:`_passes_thresholds`, чтобы менять пороги без перепарсинга
         (кэш хранит сырую статистику).
         """
@@ -195,9 +199,10 @@ class ProteinUpscalingDataset(Dataset):
             good_path = self._find_structure_file(good_row['pdb'])
             bad_path = self._find_structure_file(bad_row['pdb'])
             n_atoms, rmsd, coverage = align_structures_stats(
-                str(bad_path), str(good_path), identity_min=self.seq_identity_min
+                str(bad_path), str(good_path), identity_min=self.seq_identity_min,
+                require_backbone=True,
             )
-            if n_atoms == 0:
+            if n_atoms == 0 or not (math.isfinite(rmsd) and math.isfinite(coverage)):
                 return False, 0, float('inf'), 0.0
             return True, int(n_atoms), float(rmsd), float(coverage)
         except (FileNotFoundError, ValueError) as e:
@@ -227,63 +232,70 @@ class ProteinUpscalingDataset(Dataset):
         self._rmsd_by_idx[idx] = float(rmsd)
         self._coverage_by_idx[idx] = float(coverage)
 
-    def _load_or_create_good_indices(self) -> list[int]:
-        """Загружает/считает сырую статистику всех распарсиваемых пар и
-        применяет пороги. Кэш хранит статистику (idx,length,rmsd,coverage),
-        поэтому смена порогов не требует повторного парсинга структур.
-        """
-        loaded_from_cache = False
-        if self.prefilter_cache and self.prefilter_cache.exists():
-            logger.info(f"Loading pair stats from cache: {self.prefilter_cache}")
+    def _prefilter_key(self) -> str:
+        pairs = [(str(good['pdb']), str(bad['pdb'])) for good, bad in self.all_pairs]
+        files = {}
+        for pdb_id in sorted({pdb_id for pair in pairs for pdb_id in pair}):
             try:
-                with open(self.prefilter_cache, 'r') as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        parts = [p.strip() for p in line.split(',') if p.strip()]
-                        if not parts:
-                            continue
-                        idx = int(parts[0])
-                        length = int(parts[1]) if len(parts) > 1 else 0
-                        rmsd = float(parts[2]) if len(parts) > 2 else float('inf')
-                        # Старый кэш (3 поля) coverage не содержит → 1.0 (не
-                        # отсекаем по покрытию, чтобы не ломать прежние кэши).
-                        coverage = float(parts[3]) if len(parts) > 3 else 1.0
-                        self._record_stats(idx, length, rmsd, coverage)
-                loaded_from_cache = True
-                logger.info(f"Loaded stats for {len(self._lengths_by_idx)} pairs from cache.")
-            except Exception as e:
-                logger.error(f"Failed to load cache, regenerating: {e}")
-                self._lengths_by_idx.clear()
-                self._rmsd_by_idx.clear()
-                self._coverage_by_idx.clear()
+                path = self._find_structure_file(pdb_id)
+                stat = path.stat()
+                files[pdb_id] = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            except FileNotFoundError:
+                files[pdb_id] = None
+        payload = (1, str(self.data_folder.resolve()), self.seq_identity_min, pairs, files)
+        return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
-        if not loaded_from_cache:
+    def _read_prefilter_cache(self, key: str) -> list | None:
+        try:
+            payload = json.loads(self.prefilter_cache.read_text())
+            if payload["key"] != key:
+                return None
+            stats = payload["stats"]
+            if not isinstance(stats, list):
+                raise ValueError("Invalid pair stats")
+            for idx, length, rmsd, coverage in stats:
+                if not (isinstance(idx, int) and 0 <= idx < len(self.all_pairs)
+                        and isinstance(length, int) and length > 0
+                        and math.isfinite(rmsd) and 0 <= coverage <= 1):
+                    raise ValueError("Invalid pair stats")
+            return stats
+        except FileNotFoundError:
+            return None
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            logger.warning("Rebuilding prefilter cache %s: %s", self.prefilter_cache, e)
+            return None
+
+    def _write_prefilter_cache(self, key: str, stats: list) -> None:
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", dir=self.prefilter_cache.parent, delete=False) as f:
+                temporary = Path(f.name)
+                json.dump({"key": key, "stats": stats}, f)
+            temporary.replace(self.prefilter_cache)
+        except OSError as e:
+            logger.warning("Could not save prefilter cache %s: %s", self.prefilter_cache, e)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _load_or_create_good_indices(self) -> list[int]:
+        """Применяет пороги к статистике пар для текущих файлов и настроек выравнивания."""
+        key = self._prefilter_key() if self.prefilter_cache else None
+        stats = self._read_prefilter_cache(key) if key else None
+        if stats is None:
             logger.info("Computing pair stats (sequence alignment)...")
-            total_pairs = len(self.all_pairs)
-            for i in tqdm(range(total_pairs)):
-                ok, n_atoms, rmsd, coverage = self._pair_stats(i)
+            stats = []
+            for idx in tqdm(range(len(self.all_pairs))):
+                ok, n_atoms, rmsd, coverage = self._pair_stats(idx)
                 if ok:
-                    self._record_stats(i, n_atoms, rmsd, coverage)
-
-            if self.prefilter_cache:
-                logger.info(f"Saving pair stats to cache: {self.prefilter_cache}")
-                try:
-                    with open(self.prefilter_cache, 'w') as f:
-                        for idx in sorted(self._lengths_by_idx.keys()):
-                            length = self._lengths_by_idx[idx]
-                            rmsd = self._rmsd_by_idx.get(idx, float('inf'))
-                            coverage = self._coverage_by_idx.get(idx, 0.0)
-                            f.write(f"{idx},{length},{rmsd:.4f},{coverage:.4f}\n")
-                except Exception as e:
-                    logger.error(f"Failed to save cache: {e}")
-
-        good_indices = [
-            idx for idx in sorted(self._lengths_by_idx.keys())
-            if self._passes_thresholds(idx)
-        ]
-        return good_indices
+                    stats.append((idx, n_atoms, rmsd, coverage))
+            if key and key == self._prefilter_key():
+                self._write_prefilter_cache(key, stats)
+        else:
+            logger.info("Loaded stats for %d pairs from %s", len(stats), self.prefilter_cache)
+        for idx, length, rmsd, coverage in stats:
+            self._record_stats(idx, length, rmsd, coverage)
+        return [idx for idx in sorted(self._lengths_by_idx) if self._passes_thresholds(idx)]
 
     def __len__(self) -> int:
         return len(self.good_pair_indices)
@@ -468,21 +480,24 @@ class BucketBatchSampler(Sampler):
 
 
 class CurriculumSampler(Sampler):
-    def __init__(self, dataset: ProteinUpscalingDataset, batch_size: int, schedule_fn=None, shuffle_within_bucket: bool = True):
-        self.dataset = dataset
+    def __init__(
+        self,
+        dataset: ProteinUpscalingDataset,
+        batch_size: int,
+        schedule_fn=None,
+        shuffle_within_bucket: bool = True,
+        indices: list[int] | None = None,
+    ):
         self.batch_size = batch_size
         self.shuffle_within_bucket = shuffle_within_bucket
 
-        self._idxs = list(range(len(dataset)))
-        
-        def _rmsd_for_dataset_idx(i):
-            actual_idx = dataset.good_pair_indices[i]
-            return dataset._rmsd_by_idx.get(actual_idx, float('inf'))
-        
-        if not dataset._rmsd_by_idx:
-            self.sorted_by_difficulty = list(range(len(dataset)))
-        else:
-            self.sorted_by_difficulty = sorted(self._idxs, key=_rmsd_for_dataset_idx)
+        selected = range(len(dataset)) if indices is None else indices
+        self.rmsd_by_index = {
+            i: dataset._rmsd_by_idx.get(dataset.good_pair_indices[i], float('inf'))
+            for i in selected
+        }
+        self.sorted_by_difficulty = sorted(self.rmsd_by_index, key=self.rmsd_by_index.__getitem__)
+        self.max_rmsd = max((r for r in self.rmsd_by_index.values() if math.isfinite(r)), default=None)
 
         self.schedule_fn = schedule_fn or (lambda epoch, max_rmsd: max_rmsd * min(1.0, (epoch + 1) / 20.0))
 
@@ -490,21 +505,11 @@ class CurriculumSampler(Sampler):
         raise RuntimeError("CurriculumSampler requires calling get_epoch_iterator(epoch).")
 
     def get_epoch_iterator(self, epoch: int):
-        # Если RMSD-таблица пуста (например, prefilter_cache не использовался),
-        # curriculum-фильтр не имеет данных для отсечения — возвращаем все
-        # индексы. Иначе модель учится только на крошечном фиксированном
-        # подмножестве, потому что любой `inf <= thr` ложен.
-        if not self.dataset._rmsd_by_idx:
+        if self.max_rmsd is None:
             allowed = list(self.sorted_by_difficulty)
         else:
-            max_rmsd_all = max(self.dataset._rmsd_by_idx.values()) or 1.0
-            thr = self.schedule_fn(epoch, max_rmsd_all)
-            allowed = [
-                i for i in self.sorted_by_difficulty
-                if self.dataset._rmsd_by_idx.get(
-                    self.dataset.good_pair_indices[i], float('inf')
-                ) <= thr
-            ]
+            thr = self.schedule_fn(epoch, self.max_rmsd)
+            allowed = [i for i in self.sorted_by_difficulty if self.rmsd_by_index[i] <= thr]
             if not allowed:
                 # На очень ранних эпохах thr ещё ниже минимума → берём
                 # первые 10% самых лёгких пар вместо нулевого батча.

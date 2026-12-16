@@ -11,6 +11,7 @@ from upscaler.data.seq_align import (
 
 
 LOGGER = logging.getLogger(__name__)
+BACKBONE_ATOMS = frozenset(("N", "CA", "C"))
 
 
 def _atom_arrays_from_alignment(
@@ -108,17 +109,26 @@ def align_structures_stats(
     low_path: str,
     high_path: str,
     identity_min: float = 0.8,
+    *,
+    require_backbone: bool = False,
 ) -> tuple[int, float, float]:
     """Лёгкая статистика пары для prefilter: (n_atoms, rmsd, coverage).
 
     ``coverage`` — доля совпавших остатков относительно меньшей структуры
     (см. :pyattr:`SeqAlignment.coverage`). ``rmsd`` — post-Kabsch RMSD по
-    совпавшим атомам. Если совпавших атомов нет, возвращает
-    ``(0, inf, 0.0)``.
+    совпавшим атомам. При ``require_backbone=True`` в ``n_atoms``
+    учитываются только остатки с общими N, CA и C. Если подходящих атомов
+    нет, RMSD равен inf.
     """
     aln = align_structures_by_sequence(low_path, high_path, identity_min=identity_min)
     low_coords, high_coords, *_ = _atom_arrays_from_alignment(aln)
     n_atoms = int(low_coords.shape[0])
+    if require_backbone:
+        common_atoms = (low.atoms.keys() & high.atoms.keys() for low, high in aln.matched_pairs)
+        n_atoms = sum(
+            len(names) for names in common_atoms
+            if BACKBONE_ATOMS <= {name.upper() for name in names}
+        )
     coverage = aln.coverage
     if n_atoms == 0:
         return 0, float("inf"), coverage

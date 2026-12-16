@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -14,10 +15,10 @@ from Bio.PDB.StructureBuilder import StructureBuilder
 from torch.utils.data import Dataset, Subset
 import torch
 
-from quick_train import build_mini_dataloaders
 from upscaler.data.align import align_structures, kabsch_superimpose
-from upscaler.data.dataset import ProteinUpscalingDataset, _get_residue_data
+from upscaler.data.dataset import CurriculumSampler, ProteinUpscalingDataset, _get_residue_data
 from upscaler.tests import ComponentTestCase
+from upscaler.tests.quick_training_experiment import select_pairs
 from upscaler.tests.test_data_components import BACKBONE, ELEMENTS, _residue_atom_coords
 from upscaler.tests.test_training_components import _make_dummy_sample
 from upscaler.training.cross_validation import ProteinFoldCrossValidation
@@ -100,14 +101,24 @@ class UniProtSplitTest(ComponentTestCase):
 
     def test_quick_experiment_splits_before_limiting_pairs(self):
         dataset = GroupedDataset(['A'] * 20 + ['B'] * 20 + ['C'] * 20)
-        train, val = build_mini_dataloaders(dataset, max_pairs=6)
-        self.assert_proteins_disjoint(dataset, train.dataset.indices, val.dataset.indices)
-        self.assertLessEqual(len(train.dataset) + len(val.dataset), 6)
-        self.assertTrue(len(train.dataset) and len(val.dataset))
+        args = SimpleNamespace(skip_phase2=False, train_pairs=4, val_pairs=2, seed=42, max_atoms=100)
+        train, val, manifest = select_pairs(dataset, args)
+        train_indices = [pair['dataset_index'] for pair in manifest if pair['split'] == 'train']
+        val_indices = [pair['dataset_index'] for pair in manifest if pair['split'] == 'val']
+        self.assert_proteins_disjoint(dataset, train_indices, val_indices)
+        self.assertEqual((len(train), len(val)), (4, 2))
         with self.assertRaises(ValueError):
-            build_mini_dataloaders(GroupedDataset(['A'] * 20))
+            select_pairs(GroupedDataset(['A'] * 20), args)
         with self.assertRaises(ValueError):
-            build_mini_dataloaders(dataset, max_pairs=1)
+            select_pairs(dataset, SimpleNamespace(**{**vars(args), 'train_pairs': 50}))
+
+    def test_curriculum_uses_only_training_pairs_for_difficulty_and_fallback(self):
+        dataset = GroupedDataset(['A', 'B', 'C'])
+        dataset.good_pair_indices = [3, 4, 7]
+        dataset._rmsd_by_idx = {3: 0.1, 4: 3.0, 7: 8.0, 8: 100.0}
+        sampler = CurriculumSampler(dataset, 2, indices=[1, 2], shuffle_within_bucket=False)
+        self.assertEqual(list(sampler.get_epoch_iterator(0)), [[1]])
+        self.assertEqual(list(sampler.get_epoch_iterator(19)), [[1, 2]])
 
     def test_cross_validation_groups_proteins_and_excludes_unknowns_from_validation(self):
         dataset = GroupedDataset(['A'] * 5 + ['B'] * 2 + ['C'] * 4 + [None])
@@ -176,6 +187,31 @@ def write_multichain_structure(path, chain_ids, shift=None):
 
 
 class ChainAlignmentTest(ComponentTestCase):
+    def test_prefilter_rebuilds_when_structure_files_appear_or_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / 'pairs.csv'
+            cache = root / 'cache.txt'
+            pd.DataFrame([
+                {'uniprot_id': 'A', 'pdb': 'good', 'resolution': 1.5},
+                {'uniprot_id': 'A', 'pdb': 'bad', 'resolution': 4.5},
+            ]).to_csv(csv_path, index=False)
+            self.assertEqual(len(ProteinUpscalingDataset(csv_path, root, prefilter_cache=cache)), 0)
+            write_multichain_structure(root / 'good.pdb', ('A',))
+            bad_path = root / 'bad.pdb'
+            write_multichain_structure(bad_path, ('A',))
+            complete = bad_path.read_text()
+            ca_only = [line for line in complete.splitlines() if line[12:16].strip() == 'CA']
+            bad_path.write_text('\n'.join(ca_only) + '\nEND\n')
+            self.assertEqual(len(ProteinUpscalingDataset(csv_path, root, prefilter_cache=cache)), 0)
+
+            bad_path.write_text(complete)
+            dataset = ProteinUpscalingDataset(csv_path, root, prefilter_cache=cache)
+            self.assertEqual(len(dataset), 1)
+            self.assertEqual(dataset.get_num_atoms(0), int(dataset[0]['length']))
+            with patch.object(ProteinUpscalingDataset, '_pair_stats', side_effect=AssertionError):
+                self.assertEqual(len(ProteinUpscalingDataset(csv_path, root, prefilter_cache=cache)), 1)
+
     def test_csv_dataset_and_loaders_preserve_chains_and_protein_split(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
