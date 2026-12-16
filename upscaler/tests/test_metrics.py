@@ -77,6 +77,14 @@ class MetricsTest(ComponentTestCase):
         assert clash_score_masked.item() >= 0
         print("QualityMetrics.compute_clash_score test passed.")
 
+    def test_lddt_averages_four_thresholds(self):
+        target = torch.tensor([[[0., 0., 0.], [2., 0., 0.]]])
+        for delta, expected in ((0., 1.), (0.75, 0.75), (1.5, 0.5), (3., 0.25), (4., 0.)):
+            with self.subTest(delta=delta):
+                prediction = target.clone()
+                prediction[0, 1, 0] += delta
+                self.assertEqual(QualityMetrics.compute_lddt(prediction, target).item(), expected)
+
     def test_quality_metrics_class(self):
         print("Testing QualityMetrics class...")
         batch_size, num_atoms = 2, 30

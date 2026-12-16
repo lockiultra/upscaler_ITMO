@@ -88,6 +88,7 @@ class QualityMetrics:
         
         # Маска для локальных взаимодействий
         local_mask = (true_distances < cutoff) & (true_distances > eps)
+        local_mask.diagonal(dim1=-2, dim2=-1).fill_(False)
 
         # Учитываем маску паддинга атомов (если задана)
         if mask is not None:
@@ -99,12 +100,7 @@ class QualityMetrics:
         diff = torch.abs(pred_distances - true_distances)
         
         # lDDT score
-        score_05 = (diff < 0.5).float() * 1.0
-        score_10 = ((diff >= 0.5) & (diff < 1.0)).float() * 0.5
-        score_20 = ((diff >= 1.0) & (diff < 2.0)).float() * 0.25
-        score_40 = ((diff >= 2.0) & (diff < 4.0)).float() * 0.125
-        # Суммируем все вклады
-        preserved = score_05 + score_10 + score_20 + score_40
+        preserved = sum((diff < tol).float() for tol in (0.5, 1.0, 2.0, 4.0)) / 4
         
         # Суммируем preserved * local_mask по всем парам
         numerator = torch.sum(preserved * local_mask, dim=(-1, -2))
