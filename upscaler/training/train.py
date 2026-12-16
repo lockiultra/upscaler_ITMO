@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import logging
 import warnings
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import torch
 import torch.nn as nn
@@ -12,6 +14,8 @@ from upscaler.config import (
     CSV_FILE,
     DATA_FOLDER,
     DEVICE,
+    RESOLUTION_GOOD,
+    RESOLUTION_BAD,
     COVERAGE_MIN,
     PAIR_RMSD_MAX,
     SEQ_IDENTITY_MIN,
@@ -37,7 +41,7 @@ def get_optimizer(model: nn.Module, lr: float = 1e-4) -> torch.optim.Optimizer:
     return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
 
 
-def get_scheduler(optimizer: torch.optim.Optimizer) -> torch.optim.lr_scheduler._LRScheduler:
+def get_scheduler(optimizer: torch.optim.Optimizer) -> torch.optim.lr_scheduler.ReduceLROnPlateau:
     return torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", patience=5, factor=0.5
     )
@@ -61,7 +65,15 @@ def save_checkpoint(
     }
     if pipeline_state is not None:
         payload["pipeline_state"] = pipeline_state
-    torch.save(payload, checkpoint_path)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=checkpoint_dir, delete=False) as f:
+            temporary = Path(f.name)
+            torch.save(payload, f)
+        temporary.replace(checkpoint_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     logger.info(f"Saved checkpoint to {checkpoint_path}")
 
 
@@ -74,10 +86,15 @@ def load_checkpoint(
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     model.load_state_dict(checkpoint["model_state_dict"])
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-    if pipeline is not None and "pipeline_state" in checkpoint:
-        pipeline.load_state_dict(checkpoint["pipeline_state"])
     epoch = int(checkpoint.get("epoch", 0))
     metric = float(checkpoint.get("metric", 0.0))
+    if pipeline is not None:
+        state = dict(checkpoint.get("pipeline_state", {}))
+        if "metric" in checkpoint:
+            state.setdefault("best_val_metric", metric)
+        pipeline.load_state_dict(state)
+        if pipeline.scheduler is not None and "scheduler_state_dict" not in state:
+            logger.warning("Checkpoint does not contain scheduler history: %s", checkpoint_path)
     logger.info(f"Loaded checkpoint {checkpoint_path} (epoch {epoch}, metric {metric:.4f})")
     return epoch, metric
 
@@ -102,7 +119,7 @@ def build_dataloaders(
     -------
     (train_loader, val_loader, train_subset, val_subset)
         В curriculum-режиме ``train_loader is None``: caller обязан
-        самостоятельно использовать ``CurriculumSampler`` на ``train_subset``.
+        самостоятельно передать индексы ``train_subset`` в ``CurriculumSampler``.
     """
     if pin_memory is None:
         pin_memory = device.type == "cuda"
@@ -180,6 +197,8 @@ def train_model(
     logger.info("Loading dataset...")
     dataset = ProteinUpscalingDataset(
         csv_file, data_folder,
+        resolution_good=RESOLUTION_GOOD,
+        resolution_bad=RESOLUTION_BAD,
         prefilter_cache=prefilter_cache,
         coverage_min=COVERAGE_MIN,
         rmsd_max=PAIR_RMSD_MAX,
@@ -192,7 +211,10 @@ def train_model(
         dataset, batch_size, device, use_bucket=use_bucket,
         use_curriculum=use_curriculum,
     )
-    train_indices_set = set(train_subset.indices) if use_curriculum else set()
+    curriculum_sampler = (
+        CurriculumSampler(dataset, batch_size=batch_size, indices=train_subset.indices)
+        if use_curriculum else None
+    )
 
     # init model
     logger.info("Initializing model...")
@@ -217,80 +239,37 @@ def train_model(
 
     start_epoch = 0
     if resume_from_checkpoint:
-        if os.path.exists(resume_from_checkpoint):
-            start_epoch, _ = load_checkpoint(model, optimizer, resume_from_checkpoint, pipeline=pipeline)
-            start_epoch += 1
-        else:
-            logger.warning(f"resume_from_checkpoint path not found: {resume_from_checkpoint}")
+        start_epoch, _ = load_checkpoint(model, optimizer, resume_from_checkpoint, pipeline=pipeline)
+        start_epoch += 1
 
     logger.info("Starting training...")
-    best_val_metric = float("inf")
 
     for epoch in range(start_epoch, num_epochs):
-        if use_curriculum:
+        if curriculum_sampler is not None:
             logger.info(f"Epoch {epoch+1}/{num_epochs} (Curriculum mode)")
-            curriculum_sampler = CurriculumSampler(dataset, batch_size=batch_size)
-            epoch_iterator = curriculum_sampler.get_epoch_iterator(epoch)
-
-            total_loss = 0.0
-            total_metrics = {
-                "fape": 0.0,
-                "clash": 0.0,
-                "physics": 0.0,
-                "total": 0.0,
-            }
-            num_batches = 0
-            batch_idx = 0
-            for batch_indices in epoch_iterator:
-                batch_indices = [i for i in batch_indices if i in train_indices_set]
-                if not batch_indices:
-                    continue
-                batch_samples = [dataset[i] for i in batch_indices]
-                batch = collate_batch(batch_samples)
-                loss, metrics = pipeline.train_one_batch(batch)
-                total_loss += float(loss.cpu().item())
-                for k in total_metrics.keys():
-                    if k in metrics:
-                        total_metrics[k] += float(metrics[k].cpu().item())
-                num_batches += 1
-
-                if batch_idx % 10 == 0:
-                    logger.info(f"Train Batch {batch_idx} — loss {loss.item():.4f}")
-                batch_idx += 1
-            avg_loss = total_loss / num_batches if num_batches else 0.0
-            avg_metrics = {
-                k: (v / num_batches if num_batches else 0.0) for k, v in total_metrics.items()
-            }
-            avg_metrics["loss"] = avg_loss
-            train_metrics = avg_metrics
-            logger.info(f"Train metrics: {train_metrics}")
+            train_batches = (
+                collate_batch([dataset[i] for i in batch_indices])
+                for batch_indices in curriculum_sampler.get_epoch_iterator(epoch)
+            )
         else:
             logger.info(f"Epoch {epoch+1}/{num_epochs}")
+            train_batches = train_loader
 
-            train_metrics = pipeline.train_epoch(train_loader)
-            logger.info(f"Train metrics: {train_metrics}")
+        train_metrics = pipeline.train_epoch(train_batches)
+        logger.info(f"Train metrics: {train_metrics}")
 
         val_metrics = pipeline.validate(val_loader)
         logger.info(f"Val metrics: {val_metrics}")
 
-        if scheduler is not None:
-            try:
-                scheduler.step(val_metrics["val_rmsd"])
-            except Exception:
-                # fallback if scheduler expects loss
-                scheduler.step(train_metrics["loss"])
-
-        # Save best by validation RMSD
-        if val_metrics["val_rmsd"] < best_val_metric:
-            best_val_metric = val_metrics["val_rmsd"]
-            pipeline_state = pipeline.state_dict()
-            save_checkpoint(model, optimizer, epoch, best_val_metric, checkpoint_dir, pipeline_state)
-            logger.info(f"New best model saved (val_rmsd={best_val_metric:.4f})")
-
-        # periodic save every 10 epochs
-        if (epoch + 1) % 10 == 0:
-            pipeline_state = pipeline.state_dict()
-            save_checkpoint(model, optimizer, epoch, val_metrics["val_rmsd"], checkpoint_dir, pipeline_state)
+        val_rmsd = val_metrics["val_rmsd"]
+        scheduler.step(val_rmsd)
+        improved = val_rmsd < pipeline.best_val_metric
+        if improved:
+            pipeline.best_val_metric = val_rmsd
+        if improved or (epoch + 1) % 10 == 0:
+            save_checkpoint(model, optimizer, epoch, val_rmsd, checkpoint_dir, pipeline.state_dict())
+        if improved:
+            logger.info(f"New best model saved (val_rmsd={val_rmsd:.4f})")
 
     logger.info("Training finished.")
 

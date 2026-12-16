@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Sized
 from typing import Any
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,7 @@ class TrainingPipeline:
         self.clip_grad_norm = clip_grad_norm
         self.metrics_calculator = metrics_calculator
         self.scheduler = scheduler
+        self.best_val_metric = float("inf")
         self.use_amp = use_amp and (self.device.type == "cuda")
         self.log_every = log_every
 
@@ -66,7 +67,7 @@ class TrainingPipeline:
         # GradScaler for AMP
         self.scaler = _make_grad_scaler(enabled=self.use_amp)
 
-    def train_epoch(self, dataloader: DataLoader) -> dict[str, float]:
+    def train_epoch(self, dataloader: Iterable) -> dict[str, float]:
         """
         Train one epoch by repeatedly calling train_one_batch().
         Returns averaged metrics over the dataloader.
@@ -79,31 +80,26 @@ class TrainingPipeline:
             "clash": 0.0,
             "physics": 0.0,
             "total": 0.0,
-            "loss": 0.0,
         }
 
-        num_batches = len(dataloader)
-
+        expected_batches = len(dataloader) if isinstance(dataloader, Sized) else "?"
+        num_batches = 0
         for batch_idx, batch in enumerate(dataloader):
-
             loss, metrics = self.train_one_batch(batch)
-
-            total_loss += float(loss)
-
-            for k in total_metrics:
-                if k in metrics:
-                    total_metrics[k] += float(metrics[k].detach().cpu().item())
-                else:
-                    total_metrics[k] += 0.0
+            batch_loss = float(loss)
+            total_loss += batch_loss
+            for key in total_metrics:
+                if key in metrics:
+                    total_metrics[key] += float(metrics[key])
+            num_batches += 1
 
             if (batch_idx % self.log_every) == 0:
-                logger.info(f"Train Batch {batch_idx}/{num_batches} — loss {float(loss):.4f}")
+                logger.info(f"Train Batch {batch_idx}/{expected_batches} — loss {batch_loss:.4f}")
 
-        avg_metrics = {k: v / num_batches for k, v in total_metrics.items()}
-        avg_metrics["loss"] = total_loss / num_batches
-
-        return avg_metrics
-
+        if not num_batches:
+            raise ValueError("Training epoch contained no batches")
+        total_metrics["loss"] = total_loss
+        return {key: value / num_batches for key, value in total_metrics.items()}
 
     def train_one_batch(
         self, batch: dict[str, torch.Tensor]
@@ -151,7 +147,7 @@ class TrainingPipeline:
         return loss.detach(), {k: v.detach() for k, v in metrics.items()}
 
     @torch.no_grad()
-    def validate(self, dataloader: DataLoader) -> dict[str, float]:
+    def validate(self, dataloader: Iterable) -> dict[str, float]:
         """
         Run validation loop. Returns averaged metrics dict:
         { 'val_rmsd', 'val_lddt', 'val_clash' }
@@ -160,8 +156,9 @@ class TrainingPipeline:
         total_rmsd = 0.0
         total_lddt = 0.0
         total_clash = 0.0
+        num_structures = 0
 
-        num_batches = len(dataloader) if hasattr(dataloader, "__len__") else 0
+        num_batches = len(dataloader) if isinstance(dataloader, Sized) else "?"
         for batch_idx, batch in enumerate(dataloader):
             # Переносим данные на устройство
             batch = {k: v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
@@ -175,44 +172,64 @@ class TrainingPipeline:
             coords_good = batch["coords_good"]
             atom_types = batch["atom_types"]
             mask = batch.get("mask", None)
+            if mask is not None:
+                mask = mask.bool()
+                valid = mask.any(dim=-1)
+                if not valid.all():
+                    pred_coords = pred_coords[valid]
+                    coords_good = coords_good[valid]
+                    atom_types = atom_types[valid]
+                    mask = mask[valid]
+
+            batch_size = coords_good.shape[0]
+            if not batch_size:
+                continue
 
             if self.metrics_calculator is not None:
+                # Kabsch RMSD infers a padding mask by default. Use an
+                # explicit mask so every evaluated structure has equal weight.
+                if mask is None:
+                    mask = torch.ones_like(atom_types, dtype=torch.bool)
                 rmsd = self.metrics_calculator.compute_rmsd(pred_coords, coords_good, mask=mask)
                 lddt = self.metrics_calculator.compute_lddt(pred_coords, coords_good, mask=mask)
                 clash = self.metrics_calculator.compute_clash_score(pred_coords, atom_types, mask=mask)
             else:
-                diff = (pred_coords - coords_good)
-                rmsd = torch.sqrt((diff ** 2).sum(dim=-1).mean())
+                squared_error = (pred_coords - coords_good).square().sum(dim=-1)
+                if mask is None:
+                    mse = squared_error.mean(dim=-1)
+                else:
+                    mse = squared_error.masked_fill(~mask, 0).sum(dim=-1) / mask.sum(dim=-1)
+                rmsd = mse.sqrt().mean()
                 lddt = torch.tensor(0.0, device=self.device)
                 clash = torch.tensor(0.0, device=self.device)
 
-            total_rmsd += float(rmsd.detach().cpu().item())
-            total_lddt += float(lddt.detach().cpu().item())
-            total_clash += float(clash.detach().cpu().item())
+            total_rmsd += float(rmsd) * batch_size
+            total_lddt += float(lddt) * batch_size
+            total_clash += float(clash) * batch_size
+            num_structures += batch_size
 
             if (batch_idx % self.log_every) == 0:
-                logger.info(f"Val Batch {batch_idx}/{num_batches if num_batches else '?'}")
+                logger.info(f"Val Batch {batch_idx}/{num_batches}")
 
-        if num_batches:
-            return {
-                "val_rmsd": total_rmsd / num_batches,
-                "val_lddt": total_lddt / num_batches,
-                "val_clash": total_clash / num_batches,
-            }
-        else:
-            return {
-                "val_rmsd": total_rmsd,
-                "val_lddt": total_lddt,
-                "val_clash": total_clash,
-            }
+        if not num_structures:
+            raise ValueError("Validation contained no structures")
+        return {
+            "val_rmsd": total_rmsd / num_structures,
+            "val_lddt": total_lddt / num_structures,
+            "val_clash": total_clash / num_structures,
+        }
 
 
     def _model_accepts_mask(self) -> bool:
         return True
 
     def state_dict(self) -> dict:
-        """Return minimal pipeline state (scaler state) for checkpointing."""
+        """Return the scaler, scheduler and best validation metric."""
         state = {}
+        if self.best_val_metric < float("inf"):
+            state["best_val_metric"] = self.best_val_metric
+        if self.scheduler is not None:
+            state["scheduler_state_dict"] = self.scheduler.state_dict()
         if hasattr(self, "scaler") and self.scaler is not None:
             try:
                 state["scaler_state_dict"] = self.scaler.state_dict()
@@ -221,7 +238,11 @@ class TrainingPipeline:
         return state
 
     def load_state_dict(self, state: dict):
-        """Load pipeline state (scaler)."""
+        """Restore the available pipeline state."""
+        if "best_val_metric" in state:
+            self.best_val_metric = float(state["best_val_metric"])
+        if self.scheduler is not None and "scheduler_state_dict" in state:
+            self.scheduler.load_state_dict(state["scheduler_state_dict"])
         if "scaler_state_dict" in state and state["scaler_state_dict"] is not None:
             try:
                 self.scaler.load_state_dict(state["scaler_state_dict"])
