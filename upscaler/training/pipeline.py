@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
+from collections import defaultdict
+
+from upscaler.utils.metrics import QualityMetrics
 from collections.abc import Iterable, Sized
 from typing import Any
 
@@ -20,11 +24,20 @@ def _make_grad_scaler(enabled: bool):
 
 
 def _autocast(enabled: bool):
-    """Аналогично — новый torch.amp.autocast, fallback на старый."""
+    """torch.amp.autocast с fallback на torch.cuda.amp для старых версий."""
     try:
         return torch.amp.autocast('cuda', enabled=enabled)
     except (AttributeError, TypeError):  # pragma: no cover
         return torch.cuda.amp.autocast(enabled=enabled)
+
+
+def true_data(batch):
+    target = {key: batch[key + '_good'] for key in ('coords', 'rots', 'trans')}
+    for key in ('atom_types', 'atom_names', 'res_map', 'res_chain', 'target_mask',
+                'target_res_mask', 'peptide_bond_index', 'clash_exclusions'):
+        if key in batch:
+            target[key] = batch[key]
+    return target
 
 
 class TrainingPipeline:
@@ -37,7 +50,7 @@ class TrainingPipeline:
         clip_grad_norm: float | None = 1.0,
         metrics_calculator=None,
         scheduler: Any | None = None,
-        use_amp: bool = True,
+        use_amp: bool = False,
         log_every: int = 10,
     ):
         """
@@ -55,7 +68,8 @@ class TrainingPipeline:
         self.optimizer = optimizer
         self.device = device
         self.clip_grad_norm = clip_grad_norm
-        self.metrics_calculator = metrics_calculator
+        self.metrics_calculator = metrics_calculator or QualityMetrics(device)
+        self.global_step = 0
         self.scheduler = scheduler
         self.best_val_metric = float("inf")
         self.use_amp = use_amp and (self.device.type == "cuda")
@@ -80,6 +94,7 @@ class TrainingPipeline:
             "clash": 0.0,
             "physics": 0.0,
             "total": 0.0,
+            "grad_norm": 0.0,
         }
 
         expected_batches = len(dataloader) if isinstance(dataloader, Sized) else "?"
@@ -109,123 +124,58 @@ class TrainingPipeline:
             k: (v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
             for k, v in batch.items()
         }
-        coords_good = batch["coords_good"]
-        atom_types = batch["atom_types"]
-        atom_names = batch["atom_names"]
-        res_map = batch["res_map"]
-
         self.optimizer.zero_grad(set_to_none=True)
-
         with _autocast(self.use_amp):
             pred_data = self.model(batch)
-
-            true_data = {
-                'rots': batch["rots_good"],
-                'trans': batch["trans_good"],
-                'coords': coords_good,
-                'atom_types': atom_types,
-                'atom_names': atom_names,
-                'res_map': res_map,
-                'res_chain': batch.get("res_chain"),
-            }
-            loss, metrics = self.loss_fn(pred_data, true_data)
-
-        if self.use_amp:
-            self.scaler.scale(loss).backward()
-            if self.clip_grad_norm is not None:
-                self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip_grad_norm)
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-        else:
-            loss.backward()
-            if self.clip_grad_norm is not None:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip_grad_norm)
-            self.optimizer.step()
-
+        loss, metrics = self.loss_fn(pred_data, true_data(batch))
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Non-finite loss for pairs {batch.get('pair_id')}")
+        self.scaler.scale(loss).backward()
+        self.scaler.unscale_(self.optimizer)
+        grad_norm = nn.utils.clip_grad_norm_(self.model.parameters(),
+                                            self.clip_grad_norm if self.clip_grad_norm is not None else float('inf'))
+        if not torch.isfinite(grad_norm):
+            raise FloatingPointError(f"Non-finite gradient for pairs {batch.get('pair_id')}")
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        self.global_step += 1
+        metrics['grad_norm'] = grad_norm
         metrics['total'] = loss.detach()
         return loss.detach(), {k: v.detach() for k, v in metrics.items()}
 
     @torch.no_grad()
-    def validate(self, dataloader: Iterable) -> dict[str, float]:
-        """
-        Run validation loop. Returns averaged metrics dict:
-        { 'val_rmsd', 'val_lddt', 'val_clash' }
-        """
+    def validate(self, dataloader: Iterable, *, baseline=False, detailed=False):
+        """Average structures, not batches. Missing bond metrics are not zeros."""
         self.model.eval()
-        total_rmsd = 0.0
-        total_lddt = 0.0
-        total_clash = 0.0
-        num_structures = 0
-
-        num_batches = len(dataloader) if isinstance(dataloader, Sized) else "?"
-        for batch_idx, batch in enumerate(dataloader):
-            # Переносим данные на устройство
-            batch = {k: v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-
+        values = defaultdict(list)
+        self.validation_rows = []
+        for batch in dataloader:
+            batch = {k: v.to(self.device, non_blocking=True) for k, v in batch.items()}
             with _autocast(self.use_amp):
-                # Вызываем модель с батчем в виде словаря
-                pred_data = self.model(batch)
-                pred_coords = pred_data['coords']
-
-            # compute metrics
-            coords_good = batch["coords_good"]
-            atom_types = batch["atom_types"]
-            mask = batch.get("mask", None)
-            if mask is not None:
-                mask = mask.bool()
-                valid = mask.any(dim=-1)
-                if not valid.all():
-                    pred_coords = pred_coords[valid]
-                    coords_good = coords_good[valid]
-                    atom_types = atom_types[valid]
-                    mask = mask[valid]
-
-            batch_size = coords_good.shape[0]
-            if not batch_size:
-                continue
-
-            if self.metrics_calculator is not None:
-                # Kabsch RMSD infers a padding mask by default. Use an
-                # explicit mask so every evaluated structure has equal weight.
-                if mask is None:
-                    mask = torch.ones_like(atom_types, dtype=torch.bool)
-                rmsd = self.metrics_calculator.compute_rmsd(pred_coords, coords_good, mask=mask)
-                lddt = self.metrics_calculator.compute_lddt(pred_coords, coords_good, mask=mask)
-                clash = self.metrics_calculator.compute_clash_score(pred_coords, atom_types, mask=mask)
-            else:
-                squared_error = (pred_coords - coords_good).square().sum(dim=-1)
-                if mask is None:
-                    mse = squared_error.mean(dim=-1)
-                else:
-                    mse = squared_error.masked_fill(~mask, 0).sum(dim=-1) / mask.sum(dim=-1)
-                rmsd = mse.sqrt().mean()
-                lddt = torch.tensor(0.0, device=self.device)
-                clash = torch.tensor(0.0, device=self.device)
-
-            total_rmsd += float(rmsd) * batch_size
-            total_lddt += float(lddt) * batch_size
-            total_clash += float(clash) * batch_size
-            num_structures += batch_size
-
-            if (batch_idx % self.log_every) == 0:
-                logger.info(f"Val Batch {batch_idx}/{num_batches}")
-
-        if not num_structures:
-            raise ValueError("Validation contained no structures")
-        return {
-            "val_rmsd": total_rmsd / num_structures,
-            "val_lddt": total_lddt / num_structures,
-            "val_clash": total_clash / num_structures,
-        }
-
-
-    def _model_accepts_mask(self) -> bool:
-        return True
+                pred = batch['coords_bad'] if baseline else self.model(batch)['coords']
+            for i in range(len(pred)):
+                sample = {k: v[i:i+1] for k, v in batch.items()}
+                mask = sample.get('target_mask', sample.get('mask'))
+                if mask is not None and not mask.any():
+                    continue
+                if not torch.isfinite(pred[i]).all():
+                    raise FloatingPointError(f"Non-finite prediction for {sample.get('pair_id')}")
+                metrics = self.metrics_calculator.evaluate(pred[i:i+1].float(), sample)
+                if not all(math.isfinite(v) for v in metrics.values()):
+                    raise FloatingPointError(f"Non-finite metrics for {sample.get('pair_id')}")
+                for key, value in metrics.items():
+                    if detailed or key in ('rmsd', 'lddt', 'clash'):
+                        values['val_' + key].append(value)
+                if 'pair_id' in sample:
+                    metrics['pair_id'] = int(sample['pair_id'].item())
+                self.validation_rows.append(metrics)
+        if not values:
+            raise ValueError('Validation contained no structures')
+        return {key: sum(rows) / len(rows) for key, rows in values.items()}
 
     def state_dict(self) -> dict:
         """Return the scaler, scheduler and best validation metric."""
-        state = {}
+        state = {'global_step': self.global_step}
         if self.best_val_metric < float("inf"):
             state["best_val_metric"] = self.best_val_metric
         if self.scheduler is not None:
@@ -239,6 +189,7 @@ class TrainingPipeline:
 
     def load_state_dict(self, state: dict):
         """Restore the available pipeline state."""
+        self.global_step = state.get("global_step", 0)
         if "best_val_metric" in state:
             self.best_val_metric = float(state["best_val_metric"])
         if self.scheduler is not None and "scheduler_state_dict" in state:
