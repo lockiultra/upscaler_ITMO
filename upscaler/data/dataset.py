@@ -16,15 +16,15 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset, Sampler
 from tqdm import tqdm
 
-from upscaler.data.align import (
-    BACKBONE_ATOMS,
-    align_structures,
-    align_structures_stats,
-    kabsch_superimpose,
-)
-from upscaler.model.geometric import frames_from_bb_coords
+from dataclasses import astuple
+from functools import lru_cache
 
+from upscaler.data.align import BACKBONE_ATOMS
+from upscaler.data.preparation import ATOM_NAME_MAP, PairStats, prepare_pair, input_chains
+from upscaler.data.seq_align import read_chains
+from upscaler.model.encoders import ATOM_TYPE_MAP, RESIDUE_TYPE_MAP
 
+PREFILTER_VERSION = 3
 logger = logging.getLogger(__name__)
 
 
@@ -37,7 +37,7 @@ def _get_residue_data(coords, atom_names, res_names, res_seqs,
     """Группирует атомы по остаткам.
 
     Возвращает также массив ``res_chain`` (int per residue) — индекс цепи
-    остатка. Это нужно loss-функциям, чтобы НЕ считать переход между
+    остатка. Это нужно loss-функциям, чтобы не считать переход между
     цепями за пептидную связь.
     """
     n = len(atom_names)
@@ -104,26 +104,26 @@ class ProteinUpscalingDataset(Dataset):
         coverage_min: float = 0.6,
         rmsd_max: float = 15.0,
         seq_identity_min: float = 0.8,
+        max_residues: int | None = 384,
+        resolution_bad_max: float = 6.0,
+        chain_mode: bool = False,
     ) -> None:
         self.data_folder = Path(data_folder)
-        self.atom_type_map = self._build_map(
-            ['C', 'N', 'O', 'S', 'H', 'P', 'SE',
-             'FE', 'ZN', 'MG', 'CA', 'MN', 'CU', 'NI', 'CO',
-             'CL', 'BR', 'I', 'F']
-        )
-        self.atom_name_map = self._build_map(
-            ['N', 'CA', 'C', 'O', 'CB', 'CG', 'CG1', 'CG2', 'CD', 'CD1', 'CD2', 
-             'CE', 'CE1', 'CE2', 'CE3', 'CZ', 'CZ2', 'CZ3', 'CH2', 'ND1', 'ND2', 
-             'NE', 'NE1', 'NE2', 'NH1', 'NH2', 'NZ', 'OD1', 'OD2', 'OE1', 'OE2', 
-             'OG', 'OG1', 'OH', 'SD', 'SE', 'SG']
-        )
-        self.residue_type_map = self._build_map(
-            ['ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
-             'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER', 'THR', 'TRP', 'TYR', 'VAL']
-        )
-        df = pd.read_csv(csv_file)
+        self.chain_mode = chain_mode
+        self.atom_type_map = ATOM_TYPE_MAP
+        self.residue_type_map = RESIDUE_TYPE_MAP
+        self.atom_name_map = ATOM_NAME_MAP
+        self.max_residues = max_residues
+        self.resolution_bad_max = resolution_bad_max
+        df = pd.read_csv(csv_file, dtype={'pdb': str, 'uniprot_id': str})
+        df['uniprot_id'] = df.uniprot_id.str.strip().str.upper()
+        df = df[df.uniprot_id.notna() & (df.uniprot_id != '')]
+        if (df.groupby(df.pdb.str.upper()).uniprot_id.nunique() > 1).any():
+            raise ValueError('PDB assigned to multiple UniProt groups')
+        self.split_uids = sorted(df.uniprot_id.unique())
         grouped = df.groupby('uniprot_id')
-        self.all_pairs = self._create_pairs(grouped, resolution_good, resolution_bad)
+        self.candidates = self._create_pairs(grouped, resolution_good, resolution_bad)
+        self.all_pairs = []
 
         self.prefilter_cache = Path(prefilter_cache) if prefilter_cache else None
         self.max_atoms = max_atoms
@@ -132,6 +132,7 @@ class ProteinUpscalingDataset(Dataset):
         self.seq_identity_min = seq_identity_min
 
         self.good_pair_indices: list[int] = []
+        self.stats: dict[int, PairStats] = {}
         self._lengths_by_idx: dict[int, int] = {}
         self._rmsd_by_idx: dict[int, float] = {}
         self._coverage_by_idx: dict[int, float] = {}
@@ -139,7 +140,7 @@ class ProteinUpscalingDataset(Dataset):
         self.good_pair_indices = self._load_or_create_good_indices()
         logger.info(
             f"Dataset initialized with {len(self.good_pair_indices)} good pairs "
-            f"out of {len(self.all_pairs)} total pairs "
+            f"from {len(self.candidates)} candidate PDB pairs "
             f"(coverage>={self.coverage_min}, rmsd<={self.rmsd_max}, "
             f"max_atoms={self.max_atoms})."
         )
@@ -163,7 +164,7 @@ class ProteinUpscalingDataset(Dataset):
         pairs: list[tuple[pd.Series, pd.Series]] = []
         for _, group in grouped:
             good = group[group['resolution'] < resolution_good]
-            bad = group[group['resolution'] > resolution_bad]
+            bad = group[(group.resolution > resolution_bad) & (group.resolution <= self.resolution_bad_max)]
             pairs.extend((g, b) for _, g in good.iterrows() for _, b in bad.iterrows())
         return pairs
 
@@ -178,7 +179,7 @@ class ProteinUpscalingDataset(Dataset):
         return None
 
     def _find_structure_file(self, pdb_id: str) -> Path:
-        possible_suffixes = ['.pdb', '.cif']
+        possible_suffixes = ['.pdb', '.cif', '.mmcif']
         for suffix in possible_suffixes:
             path = self.data_folder / f"{pdb_id}{suffix}"
             if path.exists():
@@ -186,54 +187,35 @@ class ProteinUpscalingDataset(Dataset):
         tried_paths = [str(self.data_folder / f"{pdb_id}{s}") for s in possible_suffixes]
         raise FileNotFoundError(f"Structure file for {pdb_id} not found. Tried: {tried_paths}")
 
-    def _pair_stats(self, idx: int) -> tuple[bool, int, float, float]:
-        """Считает статистику пары: (parsed_ok, n_atoms, rmsd, coverage).
+    def _prepare(self, idx):
+        good, bad = self.all_pairs[idx]
+        return prepare_pair(self._find_structure_file(bad.pdb), self._find_structure_file(good.pdb),
+                            self.seq_identity_min, chain_id=self.stats[idx].input_chain)
 
-        ``parsed_ok`` — удалось ли сопоставить атомы остатков с полным каркасом.
-        Пороги фильтрации применяет
-        :meth:`_passes_thresholds`, чтобы менять пороги без перепарсинга
-        (кэш хранит сырую статистику).
-        """
+    def _pair_stats(self, idx, reader):
+        good, bad = self.candidates[idx]
         try:
-            good_row, bad_row = self.all_pairs[idx]
-            good_path = self._find_structure_file(good_row['pdb'])
-            bad_path = self._find_structure_file(bad_row['pdb'])
-            n_atoms, rmsd, coverage = align_structures_stats(
-                str(bad_path), str(good_path), identity_min=self.seq_identity_min,
-                require_backbone=True,
-            )
-            if n_atoms == 0 or not (math.isfinite(rmsd) and math.isfinite(coverage)):
-                return False, 0, float('inf'), 0.0
-            return True, int(n_atoms), float(rmsd), float(coverage)
-        except (FileNotFoundError, ValueError) as e:
-            logger.debug(f"Pair {idx} could not be aligned: {e}")
-            return False, 0, float('inf'), 0.0
-        except Exception as e:
-            logger.warning(f"Unexpected error checking pair {idx}: {e}")
-            return False, 0, float('inf'), 0.0
+            low = self._find_structure_file(bad.pdb)
+            high = self._find_structure_file(good.pdb)
+            choices = input_chains(reader(low)) if self.chain_mode else [None]
+            for chain in choices:
+                try:
+                    yield prepare_pair(low, high, self.seq_identity_min, reader=reader,
+                                       stats_only=True, chain_id=chain)
+                except ValueError as exc:
+                    logger.debug('Rejected pair %d chain %s: %s', idx, chain, exc)
+        except FileNotFoundError as exc:
+            logger.warning('Rejected pair %d: %s', idx, exc)
 
-    def _passes_thresholds(self, idx: int) -> bool:
-        """Прошла ли пара пороги качества (coverage / rmsd / max_atoms)."""
-        n_atoms = self._lengths_by_idx.get(idx, 0)
-        rmsd = self._rmsd_by_idx.get(idx, float('inf'))
-        coverage = self._coverage_by_idx.get(idx, 0.0)
-        if n_atoms <= 0:
-            return False
-        if self.max_atoms is not None and n_atoms > self.max_atoms:
-            return False
-        if coverage < self.coverage_min:
-            return False
-        if rmsd > self.rmsd_max:
-            return False
-        return True
-
-    def _record_stats(self, idx: int, n_atoms: int, rmsd: float, coverage: float) -> None:
-        self._lengths_by_idx[idx] = int(n_atoms)
-        self._rmsd_by_idx[idx] = float(rmsd)
-        self._coverage_by_idx[idx] = float(coverage)
+    def _passes_thresholds(self, idx):
+        stats = self.stats[idx]
+        return ((self.max_atoms is None or stats.atoms <= self.max_atoms)
+                and (self.max_residues is None or stats.residues <= self.max_residues)
+                and min(stats.coverage_bad, stats.coverage_good) >= self.coverage_min
+                and stats.rmsd <= self.rmsd_max)
 
     def _prefilter_key(self) -> str:
-        pairs = [(str(good['pdb']), str(bad['pdb'])) for good, bad in self.all_pairs]
+        pairs = [(str(good['pdb']), str(bad['pdb'])) for good, bad in self.candidates]
         files = {}
         for pdb_id in sorted({pdb_id for pair in pairs for pdb_id in pair}):
             try:
@@ -242,7 +224,7 @@ class ProteinUpscalingDataset(Dataset):
                 files[pdb_id] = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
             except FileNotFoundError:
                 files[pdb_id] = None
-        payload = (1, str(self.data_folder.resolve()), self.seq_identity_min, pairs, files)
+        payload = (PREFILTER_VERSION, self.chain_mode, str(self.data_folder.resolve()), self.seq_identity_min, pairs, files)
         return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
     def _read_prefilter_cache(self, key: str) -> list | None:
@@ -253,11 +235,14 @@ class ProteinUpscalingDataset(Dataset):
             stats = payload["stats"]
             if not isinstance(stats, list):
                 raise ValueError("Invalid pair stats")
-            for idx, length, rmsd, coverage in stats:
-                if not (isinstance(idx, int) and 0 <= idx < len(self.all_pairs)
-                        and isinstance(length, int) and length > 0
-                        and math.isfinite(rmsd) and 0 <= coverage <= 1):
-                    raise ValueError("Invalid pair stats")
+            for idx, *values in stats:
+                entry = PairStats(*values)
+                if not (isinstance(idx, int) and 0 <= idx < len(self.candidates)
+                        and isinstance(entry.atoms, int) and isinstance(entry.residues, int)
+                        and 2 <= entry.matched <= entry.residues <= entry.atoms // 3
+                        and math.isfinite(entry.rmsd) and entry.rmsd >= 0
+                        and 0 <= entry.coverage_bad <= 1 and 0 <= entry.coverage_good <= 1):
+                    raise ValueError('Invalid pair stats')
             return stats
         except FileNotFoundError:
             return None
@@ -268,6 +253,7 @@ class ProteinUpscalingDataset(Dataset):
     def _write_prefilter_cache(self, key: str, stats: list) -> None:
         temporary = None
         try:
+            self.prefilter_cache.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(mode="w", dir=self.prefilter_cache.parent, delete=False) as f:
                 temporary = Path(f.name)
                 json.dump({"key": key, "stats": stats}, f)
@@ -285,16 +271,21 @@ class ProteinUpscalingDataset(Dataset):
         if stats is None:
             logger.info("Computing pair stats (sequence alignment)...")
             stats = []
-            for idx in tqdm(range(len(self.all_pairs))):
-                ok, n_atoms, rmsd, coverage = self._pair_stats(idx)
-                if ok:
-                    stats.append((idx, n_atoms, rmsd, coverage))
+            reader = lru_cache(maxsize=8)(read_chains)
+            for idx in tqdm(range(len(self.candidates))):
+                for entry in self._pair_stats(idx, reader):
+                    stats.append((idx, *astuple(entry)))
+            reader.cache_clear()
             if key and key == self._prefilter_key():
                 self._write_prefilter_cache(key, stats)
         else:
             logger.info("Loaded stats for %d pairs from %s", len(stats), self.prefilter_cache)
-        for idx, length, rmsd, coverage in stats:
-            self._record_stats(idx, length, rmsd, coverage)
+        for idx, (candidate, *values) in enumerate(stats):
+            self.all_pairs.append(self.candidates[candidate])
+            entry = self.stats[idx] = PairStats(*values)
+            self._lengths_by_idx[idx] = entry.atoms
+            self._rmsd_by_idx[idx] = entry.rmsd
+            self._coverage_by_idx[idx] = min(entry.coverage_bad, entry.coverage_good)
         return [idx for idx in sorted(self._lengths_by_idx) if self._passes_thresholds(idx)]
 
     def __len__(self) -> int:
@@ -314,169 +305,98 @@ class ProteinUpscalingDataset(Dataset):
             raise IndexError('ProteinUpscalingDataset index out of range')
 
         actual_idx = self.good_pair_indices[idx]
-        good_row, bad_row = self.all_pairs[actual_idx]
-
         try:
-            good_path = self._find_structure_file(good_row['pdb'])
-            bad_path = self._find_structure_file(bad_row['pdb'])
-        except FileNotFoundError as e:
-            logger.error(f"File not found for pair {actual_idx}: {e}")
-            raise e
+            sample = self._prepare(actual_idx)
+        except (ValueError, FileNotFoundError) as exc:
+            raise ValueError(f'Invalid pair {actual_idx}: {exc}') from exc
+        sample['pair_id'] = torch.tensor(actual_idx)
+        return sample
 
-        try:
-            (
-                low_coords, high_coords,
-                atom_elements, atom_names, res_names, res_seqs,
-                chain_ids, icodes,
-            ) = align_structures(
-                str(bad_path), str(good_path),
-                identity_min=self.seq_identity_min,
-            )
-        except ValueError as e:
-            logger.error(f"Alignment failed for pair {actual_idx} ({bad_row['pdb']}, {good_row['pdb']}): {e}")
-            raise e
-
-        if low_coords.shape[0] > 0:
-            aligned_high_coords, _, _, _ = kabsch_superimpose(low_coords, high_coords)
-            high_coords = aligned_high_coords
-
-        bb_coords_bad, res_map_bad, atom_mask_bad, res_chain_bad = _get_residue_data(
-            low_coords, atom_names, res_names, res_seqs,
-            chain_ids=chain_ids, icodes=icodes,
-        )
-        bb_coords_good, res_map_good, atom_mask_good, _ = _get_residue_data(
-            high_coords, atom_names, res_names, res_seqs,
-            chain_ids=chain_ids, icodes=icodes,
-        )
-
-        if bb_coords_bad is None or bb_coords_good is None:
-            raise ValueError(f'Empty backbone data for pair {actual_idx}')
-        if not torch.equal(atom_mask_bad, atom_mask_good):
-            raise ValueError(f'Atom masks mismatch for pair {actual_idx}')
-
-        rots_bad, trans_bad = frames_from_bb_coords(
-            bb_coords_bad[:,0], bb_coords_bad[:,1], bb_coords_bad[:,2]
-        )
-        rots_good, trans_good = frames_from_bb_coords(
-            bb_coords_good[:,0], bb_coords_good[:,1], bb_coords_good[:,2]
-        )
-
-        atom_ids = [self.atom_type_map.get(a, 0) for a in atom_elements]
-        res_ids  = [self.residue_type_map.get(r, 0) for r in res_names]
-        atom_name_ids = [self.atom_name_map.get(name, 0) for name in atom_names]
-
-        valid_indices = atom_mask_bad.nonzero(as_tuple=True)[0]
-
-        logger.debug(
-            "Sample %s/%s: coords_good=%s, coords_bad=%s, mask_good=%d, mask_bad=%d",
-            good_row["pdb"], bad_row["pdb"],
-            tuple(bb_coords_good.shape), tuple(bb_coords_bad.shape),
-            int(atom_mask_good.sum()), int(atom_mask_bad.sum()),
-        )
-
-        return {
-            "coords_bad": torch.from_numpy(low_coords[valid_indices]).float(),
-            "coords_good": torch.from_numpy(high_coords[valid_indices]).float(),
-            "rots_bad": rots_bad,
-            "trans_bad": trans_bad,
-            "rots_good": rots_good,
-            "trans_good": trans_good,
-            "res_map": res_map_bad[valid_indices],
-            "res_chain": res_chain_bad,                        # [N_res] int
-            "atom_names": torch.tensor([atom_name_ids[i] for i in valid_indices], dtype=torch.long),
-            "atom_types": torch.tensor([atom_ids[i] for i in valid_indices], dtype=torch.long),
-            "residue_types": torch.tensor([res_ids[i] for i in valid_indices], dtype=torch.long),
-            "length": torch.tensor(len(valid_indices), dtype=torch.long),
-            "num_residues": torch.tensor(bb_coords_bad.shape[0], dtype=torch.long),
-        }
+    def get_num_residues(self, index):
+        return self.stats[self.good_pair_indices[index]].residues
 
 
 def collate_batch(batch):
+    """Input masks define the graph. Target masks only restrict supervision."""
+    if not batch:
+        raise ValueError('Empty batch')
+    labelled = 'coords_good' in batch[0]
+    if any(('coords_good' in sample) != labelled for sample in batch):
+        raise ValueError('Cannot mix labelled and inference samples')
+    keys = ['coords_bad', 'atom_names', 'atom_types', 'residue_types', 'res_map',
+            'rots_bad', 'trans_bad', 'res_chain']
+    if labelled:
+        keys += ['coords_good', 'rots_good', 'trans_good']
     out = {}
-
-    # Padding для атомных данных:
-    # - PAD-токен 0 для категориальных (atom_names/atom_types/residue_types)
-    # - sentinel -1 для res_map, чтобы паддинг-атомы не сваливались на residue 0
-    # - float-нули для координат
-    atom_padding = {
-        'coords_bad': 0.0,
-        'coords_good': 0.0,
-        'atom_names': 0,
-        'atom_types': 0,
-        'residue_types': 0,
-        'res_map': -1,
-    }
-    for k, pad_val in atom_padding.items():
-        out[k] = pad_sequence(
-            [b[k] for b in batch], batch_first=True, padding_value=pad_val
-        )
-    
-    # Padding для фреймов остатков
-    out['rots_bad'] = pad_sequence([b['rots_bad'] for b in batch], batch_first=True, padding_value=0)
-    out['trans_bad'] = pad_sequence([b['trans_bad'] for b in batch], batch_first=True, padding_value=0)
-    out['rots_good'] = pad_sequence([b['rots_good'] for b in batch], batch_first=True, padding_value=0)
-    out['trans_good'] = pad_sequence([b['trans_good'] for b in batch], batch_first=True, padding_value=0)
-
-    # Chain index per residue, паддинг -1 (sentinel для "вне всех цепей")
-    out['res_chain'] = pad_sequence(
-        [b['res_chain'] for b in batch], batch_first=True, padding_value=-1
-    )
-    
-    # Длины и маски
-    out['lengths'] = torch.tensor([b['length'] for b in batch], dtype=torch.long)
-    max_len = out['coords_bad'].shape[1]
-    arange = torch.arange(max_len).unsqueeze(0)
-    out['mask'] = (arange < out['lengths'].unsqueeze(1))
-    
-    num_residues = torch.tensor([b['num_residues'] for b in batch], dtype=torch.long)
-    max_res_len = out['rots_bad'].shape[1]
-    res_arange = torch.arange(max_res_len).unsqueeze(0)
-    out['res_mask'] = (res_arange < num_residues.unsqueeze(1))
-    
-    logger.debug(
-        "Collate: coords_good=%s, coords_bad=%s, mask=%d, res_mask=%d",
-        tuple(out["coords_good"].shape), tuple(out["coords_bad"].shape),
-        int(out["mask"].sum()), int(out["res_mask"].sum()),
-    )
+    for k in keys + ['peptide_bond_index', 'clash_exclusions']:
+        pad = -1 if k in ('res_map', 'res_chain', 'peptide_bond_index', 'clash_exclusions') else 0
+        values = [b[k] if k in b else torch.empty(0, 2, dtype=torch.long) for b in batch]
+        if k in keys and any(k not in b for b in batch):
+            raise KeyError(k)
+        out[k] = pad_sequence(values, batch_first=True, padding_value=pad)
+    if all('pair_id' in b for b in batch):
+        out['pair_id'] = torch.stack([b['pair_id'] for b in batch])
+    for key, length, tensor in [('mask', 'length', 'coords_bad'), ('res_mask', 'num_residues', 'rots_bad')]:
+        lengths = torch.tensor([int(b[length]) for b in batch])
+        if key == 'mask':
+            out['lengths'] = lengths
+        out[key] = torch.arange(out[tensor].shape[1])[None] < lengths[:, None]
+        if labelled:
+            target = 'target_' + key
+            out[target] = pad_sequence([b.get(target, torch.ones(int(b[length]), dtype=torch.bool))
+                                        for b in batch], batch_first=True) & out[key]
     return out
 
 
+def budget_batches(indices, dataset, batch_size, pair_budget):
+    """Bound every padded batch by B * max(R)^2, including the last one."""
+    batch, longest = [], 0
+    size = getattr(dataset, 'get_num_residues', None)
+    for i in indices:
+        residues = size(i) if size else 1
+        if residues ** 2 > pair_budget:
+            raise ValueError(f'Sample {i} exceeds pair budget {pair_budget}')
+        if len(batch) == batch_size or (len(batch) + 1) * max(longest, residues) ** 2 > pair_budget:
+            yield batch
+            batch, longest = [], 0
+        batch.append(i)
+        longest = max(longest, residues)
+    if batch:
+        yield batch
+
+
 class BucketBatchSampler(Sampler):
-    def __init__(
-        self,
-        dataset: ProteinUpscalingDataset,
-        batch_size: int,
-        num_buckets: int = 20,
-        shuffle: bool = True,
-        indices: list[int] | None = None,
-    ):
-        """``indices`` — опциональное подмножество индексов dataset; если задано,
-        bucket-сэмплер работает только в этом подмножестве. Так корректно
-        строится train-only loader, без потери данных.
-        """
+    def __init__(self, dataset, batch_size, num_buckets=20, shuffle=True, indices=None,
+                 seed=42, pair_budget=384 ** 2):
+        if batch_size < 1 or pair_budget < 1 or num_buckets < 1:
+            raise ValueError('Batch size, bucket count and pair budget must be positive')
         self.dataset = dataset
         self.batch_size = batch_size
-        self.num_buckets = num_buckets
         self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+        self.pair_budget = pair_budget
+        indices = range(len(dataset)) if indices is None else indices
+        key = getattr(dataset, 'get_num_residues', dataset.get_num_atoms)
+        ordered = sorted(indices, key=key)
+        size = max(batch_size, math.ceil(len(ordered) / num_buckets))
+        self.buckets = [ordered[i:i + size] for i in range(0, len(ordered), size)]
 
-        if indices is None:
-            indices = list(range(len(dataset)))
-        sorted_by_len = sorted(indices, key=lambda i: dataset.get_num_atoms(i))
-        bucket_size = max(1, math.ceil(len(sorted_by_len) / num_buckets))
-        self.buckets = [sorted_by_len[i:i+bucket_size] for i in range(0, len(sorted_by_len), bucket_size)]
+    def set_epoch(self, epoch):
+        self.epoch = epoch
 
     def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        indices = []
         for bucket in self.buckets:
-            if self.shuffle:
-                random.shuffle(bucket)
-            for i in range(0, len(bucket), self.batch_size):
-                yield bucket[i:i + self.batch_size]
+            indices.extend(rng.sample(bucket, len(bucket)) if self.shuffle else bucket)
+        batches = list(budget_batches(indices, self.dataset, self.batch_size, self.pair_budget))
+        if self.shuffle:
+            rng.shuffle(batches)
+        return iter(batches)
 
     def __len__(self):
-        total = 0
-        for b in self.buckets:
-            total += math.ceil(len(b) / self.batch_size)
-        return total
+        return sum(1 for _ in self)
 
 
 class CurriculumSampler(Sampler):
@@ -487,7 +407,12 @@ class CurriculumSampler(Sampler):
         schedule_fn=None,
         shuffle_within_bucket: bool = True,
         indices: list[int] | None = None,
+        seed=42,
+        pair_budget=384 ** 2,
     ):
+        self.dataset = dataset
+        self.seed = seed
+        self.pair_budget = pair_budget
         self.batch_size = batch_size
         self.shuffle_within_bucket = shuffle_within_bucket
 
@@ -515,9 +440,8 @@ class CurriculumSampler(Sampler):
                 # первые 10% самых лёгких пар вместо нулевого батча.
                 allowed = self.sorted_by_difficulty[: max(1, len(self.sorted_by_difficulty) // 10)]
         if self.shuffle_within_bucket:
-            random.shuffle(allowed)
-        for i in range(0, len(allowed), self.batch_size):
-            yield allowed[i:i+self.batch_size]
+            random.Random(self.seed + epoch).shuffle(allowed)
+        yield from budget_batches(allowed, self.dataset, self.batch_size, self.pair_budget)
 
     def __len__(self):
         return math.ceil(len(self.sorted_by_difficulty) / self.batch_size)

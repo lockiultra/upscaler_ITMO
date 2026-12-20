@@ -35,7 +35,8 @@ def split_indices_by_uniprot(
     if not 0.0 < val_fraction < 1.0:
         raise ValueError('val_fraction must be between 0 and 1 (exclusive)')
     groups, unknown = group_indices_by_uniprot(dataset)
-    uids = sorted(groups)
+    # Use the CSV universe, not just groups surviving a particular length cap.
+    uids = sorted(getattr(dataset, 'split_uids', groups))
     random.Random(seed).shuffle(uids)
     n_val = min(len(uids) - 1, max(1, round(val_fraction * len(uids)))) if len(uids) > 1 else 0
     val_uids = set(uids[:n_val])

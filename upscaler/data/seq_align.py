@@ -1,22 +1,14 @@
 """Sequence-based выравнивание двух белковых структур.
 
-Зачем это нужно
----------------
-Раньше атомы low/high структур сопоставлялись по *точному* ключу
-``(chain_id, resname, resseq, icode, atom_name, altloc)``. Между разными
-депозициями одного и того же белка (например, cryo-EM комплекс vs рентген
-одного домена) буквы цепей и нумерация остатков почти никогда не совпадают,
-поэтому матчилось ~6 % атомов, причём часто это были ложные совпадения
-(одинаковая буква «A» + номер, но физически разные остатки). EDA показывал
-медианное покрытие 0.064 и baseline RMSD ~30 Å — фактически мусорный
-supervision-сигнал.
-
-Здесь мы вместо этого:
+Атомы low/high структур сопоставляются не по точному ключу, а по цепям:
   1. извлекаем по цепям последовательность остатков;
   2. глобально выравниваем цепи bad↔good (BLOSUM62, global alignment);
   3. жадно сопоставляем цепи по числу совпавших остатков;
-  4. возвращаем соответствия НА УРОВНЕ ОСТАТКОВ, а атомы уже матчатся
+  4. возвращаем соответствия НА УРОВНЕ ОСТАТКОВ, а атомы матчатся
      внутри соответствующих остатков по ``atom_name`` (см. ``align.py``).
+
+Это устойчиво к тому, что между разными депозициями одного белка буквы
+цепей и нумерация остатков часто не совпадают.
 """
 from __future__ import annotations
 
@@ -243,3 +235,14 @@ def align_structures_by_sequence(
 
     matched_pairs = match_chains(low_chains, high_chains, identity_min=identity_min)
     return SeqAlignment(matched_pairs, n_res_low, n_res_high)
+
+
+def read_chains(path):
+    """Extract one model without retaining the Bio.PDB parent hierarchy."""
+    structure = _make_parser(str(path)).get_structure('protein', str(path))
+    chains = _extract_chain_residues(structure)
+    for residues in chains.values():
+        for residue in residues:
+            for atom in residue.atoms.values():
+                atom.detach_parent()
+    return chains

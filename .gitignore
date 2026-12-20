@@ -209,7 +209,7 @@ __marimo__/
 
 # data folders
 
-data/
+/data/
 mini_data/
 checkpoints/
 *.txt
