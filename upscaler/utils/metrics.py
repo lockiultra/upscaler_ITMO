@@ -1,163 +1,75 @@
 import torch
 
-from upscaler.data.dataset import ProteinUpscalingDataset
 from upscaler.data.align import kabsch_superimpose
-
-
-VDW_RADII_ANGSTROM = {
-    'C': 1.7, 'N': 1.55, 'O': 1.52, 'S': 1.8, 'H': 1.2, 'P': 1.8,
-    'SE': 1.9, 'FE': 2.0, 'ZN': 2.1, 'MG': 1.73, 'CA': 1.75, 'MN': 2.0,
-    'CU': 1.89, 'NI': 1.84, 'CO': 1.8, 'CL': 1.75, 'BR': 1.85, 'I': 1.98, 'F': 1.47
-}
-
-ATOM_TYPE_MAP = ProteinUpscalingDataset._build_map(
-    ['C', 'N', 'O', 'S', 'H', 'P', 'SE',
-     'FE', 'ZN', 'MG', 'CA', 'MN', 'CU', 'NI', 'CO',
-     'CL', 'BR', 'I', 'F']
-)
-
-
-vdw_radii_list = [0.0] 
-for atom_symbol, _ in sorted(ATOM_TYPE_MAP.items(), key=lambda item: item[1]):
-    if atom_symbol == 'PAD':
-        continue
-    vdw_radii_list.append(VDW_RADII_ANGSTROM.get(atom_symbol, 1.7))
-
-VDW_RADII_TENSOR = torch.tensor(vdw_radii_list, dtype=torch.float32)
+from upscaler.data.preparation import ATOM_NAME_MAP
+from upscaler.utils.contacts import (VDW_RADII_TENSOR, clash_per_structure, distances,
+                                     pair_chunks, peptide_lengths)
 
 
 class QualityMetrics:
-    """Класс для вычисления метрик качества апскейлинга белковых структур."""
-    
     def __init__(self, device='cpu'):
-        """
-        Args:
-            device (str or torch.device): Устройство для вычислений.
-        """
         self.device = device
         self.vdw_radii = VDW_RADII_TENSOR.to(device)
 
     @staticmethod
     def compute_rmsd(pred_coords, true_coords, eps=1e-8, mask=None):
-        """Kabsch-aligned RMSD по батчу.
-
-        Если ``mask`` не передана, неявно фильтруем строки, где обе
-        координаты ровно (0,0,0) — типичный признак паддинга после
-        ``pad_sequence``. Это защищает caller-ов, забывших mask, от
-        систематически неверного RMSD.
-        """
+        """Kabsch per structure. The origin is not a padding sentinel."""
         if mask is None:
-            pad_mask = (pred_coords.abs().sum(dim=-1) < eps) & (
-                true_coords.abs().sum(dim=-1) < eps
-            )
-            mask = ~pad_mask
-
-        rmsds = []
-        for i in range(pred_coords.shape[0]):
-            row_mask = mask[i].to(dtype=torch.bool)
-            pred_i = pred_coords[i][row_mask]
-            true_i = true_coords[i][row_mask]
-            if len(pred_i) > 0:
-                _, rmsd, _, _ = kabsch_superimpose(
-                    true_i.detach().cpu().numpy(),
-                    pred_i.detach().cpu().numpy(),
-                )
-                rmsds.append(rmsd)
-        if not rmsds:
-            return torch.tensor(0.0, device=pred_coords.device)
-        return torch.tensor(rmsds, device=pred_coords.device).mean()
+            mask = torch.ones_like(pred_coords[..., 0], dtype=torch.bool)
+        values = []
+        for pred, true, valid in zip(pred_coords, true_coords, mask.bool()):
+            if valid.any():
+                _, rmsd, _, _ = kabsch_superimpose(true[valid].detach().double().cpu().numpy(),
+                                                  pred[valid].detach().double().cpu().numpy())
+                values.append(rmsd)
+        return pred_coords.new_tensor(values or [0.]).mean()
 
     @staticmethod
-    def compute_lddt(pred_coords, true_coords, cutoff=15.0, eps=1e-8, mask=None):
-        """
-        Вычисляет Local Distance Difference Test (lDDT) score.
-        lDDT находится в диапазоне [0, 1], где 1 - идеальное совпадение.
-        
-        Args:
-            pred_coords (torch.Tensor): Предсказанные координаты [..., N, 3].
-            true_coords (torch.Tensor): Истинные координаты [..., N, 3].
-            cutoff (float): Порог расстояния для локальных взаимодействий.
-            eps (float): Малое значение для избежания деления на ноль.
-            
-        Returns:
-            torch.Tensor: Скалярный тензор со значением lDDT.
-        """
-        # Вычисление всех попарных расстояний
-        pred_distances = torch.cdist(pred_coords, pred_coords, p=2)
-        true_distances = torch.cdist(true_coords, true_coords, p=2)
-        
-        # Маска для локальных взаимодействий
-        local_mask = (true_distances < cutoff) & (true_distances > eps)
-        local_mask.diagonal(dim1=-2, dim2=-1).fill_(False)
+    def compute_lddt(pred_coords, true_coords, cutoff=15., eps=1e-8, mask=None, res_map=None):
+        """Matched-atom proxy. Pass res_map to exclude intra-residue distances."""
+        if mask is None:
+            mask = torch.ones_like(pred_coords[..., 0], dtype=torch.bool)
+        scores = pred_coords.new_zeros(len(mask))
+        counts = scores.clone()
+        for rows, valid in pair_chunks(mask, res_map):
+            ref = distances(true_coords[:, rows], true_coords)
+            valid &= ref < cutoff
+            diff = (distances(pred_coords[:, rows], pred_coords) - ref).abs()
+            scores += sum(((diff < t) & valid).sum((1, 2)) for t in (.5, 1., 2., 4.)) / 4
+            counts += valid.sum((1, 2))
+        return (scores / counts.clamp_min(1)).mean()
 
-        # Учитываем маску паддинга атомов (если задана)
-        if mask is not None:
-            m = mask.to(dtype=torch.bool)
-            pair_mask = m.unsqueeze(-1) & m.unsqueeze(-2)
-            local_mask = local_mask & pair_mask
-        
-        # Вычисление разницы расстояний
-        diff = torch.abs(pred_distances - true_distances)
-        
-        # lDDT score
-        preserved = sum((diff < tol).float() for tol in (0.5, 1.0, 2.0, 4.0)) / 4
-        
-        # Суммируем preserved * local_mask по всем парам
-        numerator = torch.sum(preserved * local_mask, dim=(-1, -2))
-        # Суммируем local_mask по всем парам
-        denominator = torch.sum(local_mask.float(), dim=(-1, -2))
-        
-        # Избегаем деления на ноль
-        denominator = torch.clamp(denominator, min=eps)
-        
-        # lDDT для каждого примера в батче
-        lddt_per_sample = numerator / denominator
-        
-        # Возвращаем средний lDDT по всем примерам в батче
-        return torch.mean(lddt_per_sample)
+    def compute_clash_score(self, coords, atom_types, eps=1e-8, mask=None, *, res_map=None,
+                            peptide_bond_index=None, clash_exclusions=None, threshold=.4):
+        return clash_per_structure(coords, atom_types, mask=mask, res_map=res_map,
+                                   peptide_bond_index=peptide_bond_index, threshold=threshold,
+                                   clash_exclusions=clash_exclusions, radii=self.vdw_radii).mean()
 
-    def compute_clash_score(self, coords, atom_types, eps=1e-8, mask=None):
-        """
-        Подсчитывает количество стерических столкновений.
-        
-        Args:
-            coords (torch.Tensor): Координаты атомов [..., N, 3].
-            atom_types (torch.LongTensor): Типы атомов [..., N].
-            eps (float): Малое значение для избежания деления на ноль.
-            
-        Returns:
-            torch.Tensor: Скалярный тензор со средним количеством столкновений на атом.
-        """
-
-        radii = self.vdw_radii[atom_types]
-        
-        # Вычисляем все попарные расстояния
-        distances = torch.cdist(coords, coords, p=2)
-        
-        # Вычисляем минимальные допустимые расстояния
-        min_distances = radii.unsqueeze(-1) + radii.unsqueeze(-2)
-        
-        # Маска для столкновений: расстояние < минимальное расстояние
-        clashes = (distances < min_distances) & (distances > eps)
-
-        # Учитываем маску паддинга атомов (если задана)
-        if mask is not None:
-            m = mask.to(dtype=torch.bool)
-            pair_mask = m.unsqueeze(-1) & m.unsqueeze(-2)
-            clashes = clashes & pair_mask
-            valid_atoms = m.float().sum(dim=-1)
-        else:
-            valid_atoms = torch.full(
-                coords.shape[:-2], float(coords.shape[-2]),
-                device=coords.device, dtype=coords.dtype
-            )
-
-        # Подсчитываем количество столкновений
-        num_clashes = torch.sum(clashes.float(), dim=(-1, -2)) / 2.0 # [...]
-
-        # Нормализуем по количеству валидных атомов
-        valid_atoms = torch.clamp(valid_atoms, min=1.0)
-        clash_score_per_sample = num_clashes / valid_atoms
-        
-        # Возвращаем средний clash score по всем примерам в батче
-        return torch.mean(clash_score_per_sample)
+    def evaluate(self, coords, batch):
+        """One structure, on the same target support for baseline and predictions."""
+        if len(coords) != 1:
+            raise ValueError('evaluate expects a single structure')
+        target = batch['coords_good']
+        valid = batch.get('mask', torch.ones_like(batch['atom_types'], dtype=torch.bool))
+        matched = valid & batch.get('target_mask', valid)
+        mapping = batch.get('res_map')
+        edges = batch.get('peptide_bond_index')
+        result = {
+            'rmsd': float(self.compute_rmsd(coords, target, mask=matched)),
+            'lddt': float(self.compute_lddt(coords, target, mask=matched, res_map=mapping)),
+            'clash': float(self.compute_clash_score(coords, batch['atom_types'], mask=valid,
+                           res_map=mapping, peptide_bond_index=edges,
+                           clash_exclusions=batch.get('clash_exclusions'))),
+        }
+        if 'atom_names' in batch:
+            names = batch['atom_names']
+            ca = matched & (names == ATOM_NAME_MAP['CA'])
+            backbone = matched & torch.isin(names, names.new_tensor([ATOM_NAME_MAP[k] for k in ('N','CA','C','O')]))
+            result['rmsd_ca'] = float(self.compute_rmsd(coords, target, mask=ca))
+            result['rmsd_backbone'] = float(self.compute_rmsd(coords, target, mask=backbone))
+            result['lddt_ca'] = float(self.compute_lddt(coords[ca][None], target[ca][None]))
+        if edges is not None:
+            lengths, present = peptide_lengths(coords, edges, valid)
+            if present.any():
+                result['peptide_mae'] = float((lengths[present] - 1.33).abs().mean())
+        return result
