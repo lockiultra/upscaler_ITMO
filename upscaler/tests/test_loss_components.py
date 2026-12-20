@@ -136,10 +136,24 @@ class LossComponentsTest(ComponentTestCase):
         atom_types = torch.full((1, n_atoms), ATOM_TYPE_MAP['C'], dtype=torch.long)
 
         physics_fn = PhysicsLoss()
-        loss = physics_fn(coords, atom_types, atom_names=atom_names, res_map=res_map)
+        edges = torch.stack([
+            torch.arange(0, n_atoms - atoms_per_res, atoms_per_res) + 2,
+            torch.arange(0, n_atoms - atoms_per_res, atoms_per_res) + 4,
+        ], dim=-1).unsqueeze(0)
+        coords.requires_grad_(True)
+        loss = physics_fn(coords, atom_types, atom_names=atom_names, res_map=res_map,
+                          peptide_bond_index=edges, tolerance=0.03)
         assert loss.shape == torch.Size([]), f"Expected scalar, got {loss.shape}"
         # При идеальных расстояниях штраф должен быть около нуля
         assert loss.item() < 1e-3, f"Expected near-zero penalty, got {loss.item()}"
+        perturbed = coords.detach().clone()
+        perturbed[0, 4, 0] += 0.1
+        perturbed.requires_grad_(True)
+        perturbed_loss = physics_fn(perturbed, atom_types, peptide_bond_index=edges, tolerance=0.03)
+        assert perturbed_loss.item() > 0
+        perturbed_loss.backward()
+        assert torch.isfinite(perturbed.grad).all()
+        assert perturbed.grad.abs().sum().item() > 0
 
         # Если атомных имён нет — возвращаем 0
         fallback = physics_fn(coords, atom_types)

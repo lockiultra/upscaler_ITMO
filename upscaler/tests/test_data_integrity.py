@@ -150,15 +150,10 @@ class UniProtSplitTest(ComponentTestCase):
                               pd.Series({'pdb': 'bad', 'uniprot_id': uid})) for uid in ('A', 'B')]
         dataset.good_pair_indices = [0, 1]
         dataset.seq_identity_min = 0.8
-        coords = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
-        arrays = (coords, coords, ['N', 'C', 'C'], ['N', 'CA', 'C'],
-                  ['ALA'] * 3, [1] * 3, ['A'] * 3, [''] * 3)
-        with patch.object(dataset, '_find_structure_file', return_value=Path('fixture.pdb')), \
-                patch('upscaler.data.dataset.align_structures', return_value=arrays) as align, \
-                patch('upscaler.data.dataset._get_residue_data', return_value=(None,) * 4):
+        with patch.object(dataset, '_prepare', side_effect=ValueError('empty backbone')) as prepare:
             with self.assertRaisesRegex(ValueError, 'pair 0'):
                 dataset[0]
-            self.assertEqual(align.call_count, 1)
+            prepare.assert_called_once_with(0)
         with self.assertRaises(IndexError):
             dataset[2]
 

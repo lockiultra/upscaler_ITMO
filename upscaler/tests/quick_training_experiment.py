@@ -22,7 +22,8 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from upscaler.config import (
-    COVERAGE_MIN, CSV_FILE, DATA_FOLDER, DEVICE, PAIR_RMSD_MAX,
+    COVERAGE_MIN, CSV_FILE, DATA_FOLDER, DEVICE, PAIR_RMSD_MAX, MAX_RESIDUES, RESOLUTION_BAD_MAX, CHAIN_MODE, PAIR_BUDGET,
+    CLASH_WEIGHT, PHYSICS_WEIGHT, PHYSICS_TOLERANCE,
     RESOLUTION_BAD, RESOLUTION_GOOD, SEQ_IDENTITY_MIN,
 )
 from upscaler.data.dataset import ProteinUpscalingDataset, collate_batch
@@ -30,7 +31,8 @@ from upscaler.loss.loss import ATOM_NAME_MAP, ATOM_TYPE_MAP, ProteinUpscalingLos
 from upscaler.model.encoders import RESIDUE_TYPE_MAP
 from upscaler.model.geometric import apply_frames, frames_from_bb_coords, rots_from_vec
 from upscaler.model.upscaler import ProteinUpscaler
-from upscaler.training.pipeline import TrainingPipeline
+from upscaler.training.pipeline import TrainingPipeline, true_data
+from upscaler.utils.contacts import peptide_lengths
 from upscaler.training.split import split_indices_by_uniprot, uniprot_id_for_index
 from upscaler.training.train import get_optimizer, load_checkpoint, save_checkpoint
 from upscaler.utils.metrics import QualityMetrics
@@ -90,7 +92,13 @@ def synthetic_dataset(count, residues, seed):
         bad = apply_frames(rotation_noise[:, None], (tg + translation_noise)[:, None],
                            good - tg[:, None])
         rb, tb = frames_from_bb_coords(bad[:, 0], bad[:, 1], bad[:, 2])
+        c = torch.arange(residues - 1) * 4 + 2
+        bonds = torch.stack([c, c + 2], dim=-1)
+        exclusions = torch.cat([torch.stack([c - 1, c + 2], dim=-1),
+                                torch.stack([c + 1, c + 2], dim=-1),
+                                torch.stack([c, c + 3], dim=-1)])
         samples.append({
+            'peptide_bond_index': bonds, 'clash_exclusions': exclusions,
             'coords_bad': bad.reshape(-1, 3), 'coords_good': good.reshape(-1, 3),
             'rots_bad': rb, 'trans_bad': tb, 'rots_good': rg, 'trans_good': tg,
             'res_map': torch.arange(residues).repeat_interleave(4),
@@ -106,10 +114,12 @@ def synthetic_dataset(count, residues, seed):
 def select_pairs(dataset, args):
     if args.skip_phase2:
         train, val = list(range(len(dataset))), []
+        if isinstance(dataset, ProteinUpscalingDataset):
+            train, _ = split_indices_by_uniprot(dataset, seed=args.seed)
         train_count, val_count = args.overfit_pairs, 0
     else:
         train, val = split_indices_by_uniprot(
-            dataset, val_fraction=args.val_pairs / (args.train_pairs + args.val_pairs), seed=args.seed,
+            dataset, val_fraction=.2, seed=args.seed,
         )
         train_count, val_count = args.train_pairs, args.val_pairs
     if len(train) < train_count or len(val) < val_count:
@@ -138,7 +148,10 @@ def select_pairs(dataset, args):
                    'atoms': int(sample['length']), 'residues': int(sample['num_residues'])}
             if isinstance(dataset, ProteinUpscalingDataset):
                 good, bad = dataset.all_pairs[dataset.good_pair_indices[index]]
-                row.update(good_pdb=str(good['pdb']), bad_pdb=str(bad['pdb']))
+                stats = dataset.stats[dataset.good_pair_indices[index]]
+                row.update(good_pdb=str(good['pdb']), bad_pdb=str(bad['pdb']),
+                           input_chain=stats.input_chain, target_chain=stats.target_chain,
+                           coverage_bad=stats.coverage_bad, coverage_good=stats.coverage_good)
             manifest.append(row)
             samples.append(sample)
             uids.append(uid)
@@ -151,29 +164,14 @@ def to_device(batch, device):
             for key, value in batch.items()}
 
 
-def true_data(batch):
-    return {'rots': batch['rots_good'], 'trans': batch['trans_good'],
-            'coords': batch['coords_good'], 'atom_types': batch['atom_types'],
-            'atom_names': batch['atom_names'], 'res_map': batch['res_map'],
-            'res_chain': batch['res_chain']}
-
-
 def geometry_metrics(coords, batch):
     """Chain-aware peptide lengths and preservation of all intra-residue distances."""
-    mask, res_map, names = batch['mask'][0], batch['res_map'][0], batch['atom_names'][0]
-    chain = batch['res_chain'][0]
-    bonds, internal_errors = [], []
-    previous_c, previous_chain, previous_residue = None, None, None
+    mask, res_map = batch['mask'][0], batch['res_map'][0]
+    lengths, valid = peptide_lengths(coords, batch['peptide_bond_index'], batch['mask'])
+    bonds = lengths[valid].tolist()
+    internal_errors = []
     for residue in torch.nonzero(batch['res_mask'][0], as_tuple=False).flatten().tolist():
         indices = torch.nonzero(mask & (res_map == residue), as_tuple=False).flatten()
-        n_indices = indices[names[indices] == ATOM_NAME_MAP['N']]
-        c_indices = indices[names[indices] == ATOM_NAME_MAP['C']]
-        current_chain = int(chain[residue])
-        if (previous_c is not None and n_indices.numel() and current_chain >= 0
-                and current_chain == previous_chain and residue == previous_residue + 1):
-            bonds.append(float(torch.norm(coords[0, previous_c] - coords[0, n_indices[0]])))
-        previous_c = int(c_indices[0]) if c_indices.numel() else None
-        previous_chain, previous_residue = current_chain, residue
         if indices.numel() > 1:
             before = torch.cdist(batch['coords_bad'][0, indices][None].float(),
                                  batch['coords_bad'][0, indices][None].float())
@@ -182,8 +180,8 @@ def geometry_metrics(coords, batch):
     return {
         'peptide_bonds': len(bonds),
         'peptide_mean': float(np.mean(bonds)) if bonds else None,
-        'peptide_mae': float(np.mean(np.abs(np.asarray(bonds) - 1.329))) if bonds else None,
-        'peptide_valid_fraction': float(np.mean(np.abs(np.asarray(bonds) - 1.329) <= 0.2)) if bonds else None,
+        'peptide_mae': float(np.mean(np.abs(np.asarray(bonds) - 1.33))) if bonds else None,
+        'peptide_valid_fraction': float(np.mean(np.abs(np.asarray(bonds) - 1.33) <= 0.2)) if bonds else None,
         'internal_distance_error_max': max(internal_errors, default=0.),
     }
 
@@ -217,9 +215,7 @@ def evaluate(pipeline, dataset, baseline=False, retain=0):
             rotations = pred['rots'][batch['res_mask']]
             row = {
                 'loss': float(loss), 'fape': float(components['fape']),
-                'rmsd': float(metrics_calculator.compute_rmsd(coords, batch['coords_good'], mask=batch['mask'])),
-                'lddt': float(metrics_calculator.compute_lddt(coords, batch['coords_good'], mask=batch['mask'])),
-                'clash': float(metrics_calculator.compute_clash_score(coords, batch['atom_types'], mask=batch['mask'])),
+                **metrics_calculator.evaluate(coords, batch),
                 'clash_loss': float(components['clash']),
                 'rotation_orthogonality_error': float((rotations.transpose(-1, -2) @ rotations
                                                       - torch.eye(3, device=device)).abs().max()),
@@ -272,7 +268,11 @@ def make_pipeline(args, device, seed):
         torch.cuda.manual_seed_all(seed)
     model = ProteinUpscaler(num_iterations=args.num_iterations).to(device)
     return TrainingPipeline(
-        model, ProteinUpscalingLoss(clash_weight=0.05, physics_weight=0.0).to(device),
+        model, ProteinUpscalingLoss(
+            clash_weight=getattr(args, 'clash_weight', CLASH_WEIGHT),
+            physics_weight=getattr(args, 'physics_weight', PHYSICS_WEIGHT),
+            physics_tolerance=getattr(args, 'physics_tolerance', PHYSICS_TOLERANCE),
+        ).to(device),
         get_optimizer(model, lr=args.lr), device, metrics_calculator=QualityMetrics(device=device),
         use_amp=args.amp, clip_grad_norm=1., log_every=args.log_every,
     )
@@ -299,7 +299,7 @@ def physical_checks(baseline, final):
         'peptide_geometry_preserved': bool(bonds_available
             and final['peptide_mae'] <= baseline['peptide_mae'] + 0.01
             and final['peptide_valid_fraction'] >= baseline['peptide_valid_fraction'] - 1e-6
-            and abs(final['peptide_mean'] - 1.329) <= 0.2),
+            and abs(final['peptide_mean'] - 1.33) <= 0.2),
         'clashes_not_increased': final['clash'] <= baseline['clash'] + 1e-6,
         'internal_geometry_preserved': final['internal_distance_error_max'] <= 2e-3,
         'rotations_valid': max(final['rotation_orthogonality_error'], final['rotation_determinant_error']) <= 2e-3,
@@ -369,8 +369,7 @@ def run_mini_training(pipeline, train, val, args, output):
     checkpoint = checkpoint_dir / 'best.pt'
     started = time.perf_counter()
     for epoch in range(1, args.epochs + 1):
-        # Use the existing single-batch pipeline while retaining diagnostics for
-        # every step instead of implementing another backward/optimizer loop.
+        # Переиспользуем single-batch pipeline, сохраняя диагностику на каждом шаге.
         totals = {}
         for batch in loader:
             pipeline.model.train()
@@ -419,6 +418,8 @@ def export_structures(output, phase, structures):
             builder.init_model(0, serial_num=1)
             previous_chain, previous_residue = None, None
             for atom in range(int(sample['length'])):
+                if label == 'target' and 'target_mask' in sample and not sample['target_mask'][atom]:
+                    continue
                 residue = int(sample['res_map'][atom])
                 chain = int(sample['res_chain'][residue])
                 if chain != previous_chain:
@@ -445,7 +446,7 @@ def write_report(output, summary):
             continue
         final = result.get('final', result.get('best'))
         lines.extend([f'## {name}', '', '| Metric | Input baseline | Model |', '|---|---:|---:|'])
-        for key in ('fape', 'rmsd', 'lddt', 'clash', 'peptide_mean', 'peptide_valid_fraction', 'internal_distance_error_max'):
+        for key in ('fape', 'rmsd', 'rmsd_ca', 'rmsd_backbone', 'lddt', 'lddt_ca', 'clash', 'peptide_mae', 'peptide_mean', 'peptide_valid_fraction', 'internal_distance_error_max'):
             before, after = result['baseline'][key], final[key]
             lines.append(f'| {key} | {before:.6f} | {after:.6f} |' if before is not None and after is not None
                          else f'| {key} | unavailable | unavailable |')
@@ -454,8 +455,8 @@ def write_report(output, summary):
         lines.extend(f"- {'PASS' if passed else 'FAIL'}: {check}" for check, passed in result['checks'].items())
         lines.append('')
     lines.extend(['Metrics use the existing project QualityMetrics definitions.',
-                  'The clash score includes bonded contacts; clash_loss uses the project bonded-pair exclusions.',
-                  'CIF exports contain matched atoms with residue and chain indices assigned by the dataset.',
+                  'Clash proxy and loss use the same input-defined contact exclusions.',
+                  'Only target CIFs are restricted to matched atoms with residue and chain indices assigned by the dataset.',
                   'Synthetic runs check the pipeline and cannot establish generalization to real proteins.', ''])
     (output / 'report.md').write_text('\n'.join(lines), encoding='utf-8')
     write_csv(output / 'baseline_vs_model.csv', rows)
@@ -503,10 +504,15 @@ def parse_args(argv=None):
     parser.add_argument('--val-pairs', type=int, default=4)
     parser.add_argument('--epochs', type=int, default=20)
     parser.add_argument('--lr', type=float, default=1e-4)
+    parser.add_argument('--clash-weight', type=float, default=CLASH_WEIGHT)
+    parser.add_argument('--physics-weight', type=float, default=PHYSICS_WEIGHT)
+    parser.add_argument('--physics-tolerance', type=float, default=PHYSICS_TOLERANCE)
     parser.add_argument('--num-iterations', type=int, default=3)
     parser.add_argument('--max-atoms', type=int, default=1500)
+    parser.add_argument('--max-residues', type=int, default=MAX_RESIDUES)
+    parser.add_argument('--prefilter-cache', type=Path, default=PROJECT_ROOT / 'artifacts' / 'p0_prefilter.json')
     parser.add_argument('--device', default=str(DEVICE), choices=('cpu', 'cuda'))
-    parser.add_argument('--amp', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--amp', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--threads', type=int, default=1, help='PyTorch CPU threads')
     parser.add_argument('--log-every', type=int, default=10)
@@ -516,11 +522,16 @@ def parse_args(argv=None):
     parser.add_argument('--strict', action='store_true', help='Exit 2 when experiment criteria fail')
     args = parser.parse_args(argv)
     for key in ('overfit_pairs', 'overfit_steps', 'train_pairs', 'val_pairs', 'epochs', 'num_iterations',
-                'max_atoms', 'threads', 'log_every'):
+                'max_atoms', 'max_residues', 'threads', 'log_every'):
         if getattr(args, key) < 1:
             parser.error(f'--{key.replace("_", "-")} must be positive')
     if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error('--lr must be finite and positive')
+    for name in ('clash_weight', 'physics_weight', 'physics_tolerance'):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+            parser.error(f'--{name.replace("_", "-")} must be finite and non-negative')
+    if args.physics_tolerance == 0:
+        parser.error('--physics-tolerance must be positive')
     if not args.skip_phase2 and args.overfit_pairs > args.train_pairs:
         parser.error('--overfit-pairs cannot exceed --train-pairs')
     if args.synthetic and (args.synthetic_residues < 2 or args.synthetic_residues * 4 > args.max_atoms):
@@ -540,7 +551,7 @@ def main(argv=None):
     summary = {'status': 'running', 'arguments': {key: str(value) if isinstance(value, Path) else value
                                                 for key, value in vars(args).items()},
                'data_source': 'synthetic' if args.synthetic else 'real', 'ready_for_full_training': False,
-               'torch_version': torch.__version__, 'device': args.device, 'output_dir': str(output.resolve())}
+               'torch_version': torch.__version__, 'chain_mode': CHAIN_MODE, 'device': args.device, 'output_dir': str(output.resolve())}
     try:
         device = torch.device(args.device)
         if device.type == 'cuda' and not torch.cuda.is_available():
@@ -558,7 +569,9 @@ def main(argv=None):
             if not args.csv_file.is_file() or not args.data_folder.is_dir():
                 raise FileNotFoundError('Provide --csv-file and --data-folder for real pairs, or use --synthetic')
             dataset = ProteinUpscalingDataset(
-                args.csv_file, args.data_folder, max_atoms=args.max_atoms, prefilter_cache=None,
+                args.csv_file, args.data_folder, max_atoms=args.max_atoms, prefilter_cache=args.prefilter_cache,
+                max_residues=min(args.max_residues, math.isqrt(PAIR_BUDGET)),
+                resolution_bad_max=RESOLUTION_BAD_MAX, chain_mode=CHAIN_MODE,
                 resolution_good=RESOLUTION_GOOD, resolution_bad=RESOLUTION_BAD,
                 coverage_min=COVERAGE_MIN, rmsd_max=PAIR_RMSD_MAX, seq_identity_min=SEQ_IDENTITY_MIN,
             )
