@@ -90,8 +90,12 @@ class LocalRefinementBlock(nn.Module):
         sender_coords = coords.view(-1, 3)[senders]
         receiver_coords = coords.view(-1, 3)[receivers]
         edge_vectors = sender_coords - receiver_coords
+        distances = edge_vectors.norm(dim=-1, keepdim=True)
+        inside = distances[:, 0] <= self.radius
+        edge_index = edge_index[:, inside]
+        edge_vectors = edge_vectors[inside]
         edge_attr = torch.cat([
-            torch.ones_like(edge_vectors[..., :1]),
+            torch.exp(-distances[inside] / self.radius),
             F.normalize(edge_vectors, dim=-1),
         ], dim=-1)
         

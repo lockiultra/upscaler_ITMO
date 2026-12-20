@@ -162,7 +162,7 @@ class SE3PositionalEncoder(nn.Module):
 
 
 class AtomTypeEmbedder(nn.Module):
-    def __init__(self, vocab_size=len(ATOM_TYPE_MAP), irreps_out="32x0e + 16x1e"):
+    def __init__(self, vocab_size=len(ATOM_TYPE_MAP), irreps_out="32x0e"):
         super().__init__()
         self.vocab_size = vocab_size
         self.irreps_out = o3.Irreps(irreps_out)
@@ -178,7 +178,7 @@ class AtomTypeEmbedder(nn.Module):
         return self.embedding(atom_types.to(self.embedding.weight.device))
 
 class ResidueTypeEmbedder(nn.Module):
-    def __init__(self, vocab_size=len(RESIDUE_TYPE_MAP), irreps_out="32x0e + 16x1e"):
+    def __init__(self, vocab_size=len(RESIDUE_TYPE_MAP), irreps_out="32x0e"):
         super().__init__()
         self.vocab_size = vocab_size
         self.irreps_out = o3.Irreps(irreps_out)
@@ -196,11 +196,21 @@ class ResidueTypeEmbedder(nn.Module):
 class ProteinEncoder(nn.Module):
     def __init__(self):
         super().__init__()
-        self.position_encoder = SE3PositionalEncoder(irreps_out="64x0e + 32x1e + 16x2e")
-        self.atom_embedder = AtomTypeEmbedder(irreps_out="64x0e + 32x1e")
-        self.residue_embedder = ResidueTypeEmbedder(irreps_out="64x0e + 32x1e")
+        self.position_encoder = SE3PositionalEncoder(irreps_out="32x0e + 16x1e + 8x2e")
+        self.atom_embedder = AtomTypeEmbedder(irreps_out="32x0e")
+        self.residue_embedder = ResidueTypeEmbedder(irreps_out="32x0e")
         self.d_out = self.position_encoder.irreps_out.dim + self.atom_embedder.irreps_out.dim + self.residue_embedder.irreps_out.dim
         self.irreps_out = self.position_encoder.irreps_out + self.atom_embedder.irreps_out + self.residue_embedder.irreps_out
+
+    def invariant_channels(self, features):
+        """Keep signed scalars, contract every higher-order irrep with itself."""
+        chunks = []
+        for (mul, ir), section in zip(self.irreps_out, self.irreps_out.slices()):
+            values = features[..., section]
+            if ir.l:
+                values = values.unflatten(-1, (mul, ir.dim)).norm(dim=-1)
+            chunks.append(values)
+        return torch.cat(chunks, -1)
 
     def forward(self, coords, atom_types, residue_types, mask=None):
         """
